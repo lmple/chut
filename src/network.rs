@@ -1,0 +1,240 @@
+//! What the helper does with IRC: received lines become messages, and waiting messages
+//! become lines. It is given the time, and never reads a clock.
+
+use crate::error::Code;
+use crate::frame::{self, Rejected, Room};
+use crate::outbox::{Action, Outbox, Pace};
+use crate::protocol::Event;
+use crate::reassembly::{Damaged, Reassembly};
+use crate::reports::{Cause, Reports};
+use std::time::Instant;
+
+/// Both directions of the connection to the peer.
+#[derive(Debug)]
+pub struct Network {
+    /// What waits to be sent.
+    pub(crate) outbox: Outbox,
+    reassembly: Reassembly,
+    reports: Reports,
+}
+
+impl Network {
+    /// Not connected, with nothing to send.
+    pub fn new(pace: Pace) -> Self {
+        Self {
+            outbox: Outbox::new(pace),
+            reassembly: Reassembly::default(),
+            reports: Reports::default(),
+        }
+    }
+
+    /// Notes whether lines can be sent, and how long they can be.
+    pub fn set_irc(
+        &mut self,
+        connected: bool,
+        target: &str,
+        prefix_len: Option<u16>,
+    ) -> Option<Event> {
+        let room = connected.then(|| Room::new(prefix_len, target)).flatten();
+        self.outbox.set_room(room);
+        (connected && room.is_none()).then(|| {
+            Event::warning(
+                Code::Refused,
+                "your address on this IRC server and your peer's nick are so long that \
+                 nothing fits in a line, so chut sends nothing",
+            )
+        })
+    }
+
+    /// Reads a line from the peer, or from anyone who pretends to be the peer.
+    pub fn receive(&mut self, text: &str, now: Instant) -> Option<Event> {
+        let cause = match frame::parse(text)? {
+            Err(Rejected::Version) => Cause::UnsupportedVersion,
+            Err(Rejected::Malformed) => Cause::BadFrame,
+            Ok(frame) => match self.reassembly.add(frame, now)? {
+                Err(Damaged) => Cause::BadFrame,
+                Ok(_) => Cause::UnknownSession,
+            },
+        };
+        self.reports.add(cause, now).then(|| {
+            let message = format!("{} ({} bytes)", cause.text(), text.len());
+            Event::warning(cause.code(), message)
+        })
+    }
+
+    /// The next thing to tell the script now. To be called until there is none.
+    pub fn poll(&mut self, now: Instant) -> Option<Event> {
+        if let Some((cause, count)) = self.reports.poll(now) {
+            let message = format!("{count} more within a minute: {}", cause.text());
+            return Some(Event::warning(cause.code(), message));
+        }
+        Some(match self.outbox.poll(now)? {
+            Action::Send(text) => Event::SendLine { text },
+            Action::Unconfirmed => Event::warning(
+                Code::Unconfirmed,
+                "your peer has not answered several attempts. chut goes on trying",
+            ),
+            Action::TooLong => Event::warning(
+                Code::Refused,
+                "a message needs too many IRC lines and was not sent",
+            ),
+        })
+    }
+
+    /// When `poll` has something next, once it has nothing now.
+    pub fn deadline(&self) -> Option<Instant> {
+        let deadlines = [self.reports.deadline(), self.outbox.deadline()];
+        deadlines.into_iter().flatten().min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::split;
+    use std::time::Duration;
+
+    fn network() -> Network {
+        Network::new(Pace::default())
+    }
+
+    fn code(event: &Event) -> Code {
+        let Event::Error {
+            code,
+            message,
+            fatal: false,
+        } = event
+        else {
+            panic!("{event:?} is not a warning");
+        };
+        assert!(!message.is_empty());
+        *code
+    }
+
+    /// The codes of the reports that these lines cause at once.
+    fn receive(network: &mut Network, lines: &[&str]) -> Vec<Code> {
+        let now = Instant::now();
+        let events = lines.iter().filter_map(|line| network.receive(line, now));
+        events.map(|event| code(&event)).collect()
+    }
+
+    fn lines(message: &[u8]) -> Vec<String> {
+        split(message, Room::new(None, "peer").unwrap())
+            .unwrap()
+            .iter()
+            .map(|line| line.as_str().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn text_without_the_marker_is_ignored() {
+        let mut network = network();
+        assert_eq!(receive(&mut network, &["", "hi", "chut is nice"]), []);
+        assert_eq!(network.deadline(), None);
+    }
+
+    #[test]
+    fn a_complete_message_belongs_to_no_session() {
+        let lines = lines(&[7; 1000]);
+        assert_eq!(lines.len(), 4);
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut network = network();
+        assert_eq!(receive(&mut network, &lines[1..]), []);
+        assert_eq!(receive(&mut network, &lines[..1]), [Code::UnknownSession]);
+    }
+
+    #[test]
+    fn invalid_lines_are_reported_by_their_code() {
+        let damaged = lines(b"abc")[0].replace("YWJj", "YWJk");
+        for (line, expected) in [
+            ("chut1:x", Code::BadFrame),
+            (&damaged, Code::BadFrame),
+            ("chut2:x", Code::UnsupportedVersion),
+        ] {
+            assert_eq!(receive(&mut network(), &[line]), [expected], "{line}");
+        }
+    }
+
+    #[test]
+    fn a_flood_gives_one_report_and_later_a_count_without_its_text() {
+        let (mut network, start) = (network(), Instant::now());
+        let line = "chut1:secretword";
+        let first = network.receive(line, start).unwrap();
+        assert_eq!(code(&first), Code::BadFrame);
+        for _ in 1..1000 {
+            assert_eq!(network.receive(line, start), None);
+        }
+        let later = network.deadline().unwrap();
+        assert_eq!(later, start + Duration::from_secs(60));
+        let count = network.poll(later).unwrap();
+        assert_eq!(code(&count), Code::BadFrame);
+        assert!(format!("{count:?}").contains("999"), "{count:?}");
+        assert_eq!(network.poll(later), None);
+        assert!(!format!("{first:?}{count:?}").contains("secretword"));
+    }
+
+    #[test]
+    fn a_waiting_message_is_sent_once_connected() {
+        let (mut network, now) = (network(), Instant::now());
+        network.outbox.send(vec![7; 100]);
+        assert_eq!(network.poll(now), None);
+        assert_eq!(network.set_irc(false, "peer", None), None);
+        assert_eq!(network.poll(now), None);
+        assert_eq!(network.set_irc(true, "peer", None), None);
+        let Some(Event::SendLine { text }) = network.poll(now) else {
+            panic!("no line was sent");
+        };
+        assert_eq!(text.as_str(), lines(&[7; 100])[0]);
+        assert_eq!(network.poll(now), None);
+    }
+
+    #[test]
+    fn the_prefix_and_the_target_limit_the_line() {
+        for (target, prefix_len, expected) in [
+            ("peer", None, 354 + 5),
+            ("peer", Some(60), 354 + 5 + 48),
+            ("averylongnick", Some(60), 354 + 5 + 48 - 9),
+        ] {
+            let mut network = network();
+            network.outbox.send(vec![7; 1000]);
+            assert_eq!(network.set_irc(true, target, prefix_len), None);
+            let Some(Event::SendLine { text }) = network.poll(Instant::now()) else {
+                panic!("no line was sent");
+            };
+            let payload = text.as_str().rsplit(':').next().unwrap().len();
+            assert!((expected - 3..=expected).contains(&payload), "{payload}");
+        }
+    }
+
+    #[test]
+    fn too_little_room_is_reported_and_nothing_is_sent() {
+        let (mut network, now) = (network(), Instant::now());
+        network.outbox.send(vec![7; 100]);
+        let event = network.set_irc(true, "peer", Some(404)).unwrap();
+        assert_eq!(code(&event), Code::Refused);
+        assert_eq!(network.poll(now), None);
+        assert_eq!(network.set_irc(false, "peer", Some(404)), None);
+        assert_eq!(network.set_irc(true, "peer", Some(403)), None);
+        assert!(network.poll(now).is_some());
+    }
+
+    #[test]
+    fn the_user_is_told_what_cannot_be_sent_or_is_not_confirmed() {
+        let (mut network, start) = (network(), Instant::now());
+        network.set_irc(true, "peer", None);
+        network.outbox.send(vec![7; 100_000]);
+        assert_eq!(code(&network.poll(start).unwrap()), Code::Refused);
+        network.outbox.set_control(vec![7; 100]);
+        let mut now = start;
+        let mut codes = Vec::new();
+        while now < start + Duration::from_secs(3600) {
+            while let Some(event) = network.poll(now) {
+                if !matches!(event, Event::SendLine { .. }) {
+                    codes.push(code(&event));
+                }
+            }
+            now = network.deadline().unwrap();
+        }
+        assert_eq!(codes, [Code::Unconfirmed]);
+    }
+}

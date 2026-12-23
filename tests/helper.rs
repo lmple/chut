@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+use chut::frame::{Room, split};
+use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -25,9 +27,14 @@ struct Helper {
 
 impl Helper {
     fn start(state: &Path) -> Self {
+        Self::start_with(state, &[])
+    }
+
+    fn start_with(state: &Path, options: &[&str]) -> Self {
         let mut process = Command::new(env!("CARGO_BIN_EXE_chut"))
             .args(["helper", "--state-dir"])
             .arg(state)
+            .args(options)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -311,7 +318,7 @@ fn without_a_session_nothing_is_sent() {
     );
     assert_eq!(
         error(&helper.ask(r#"{"type":"irc_line","text":"chut1:x"}"#)),
-        ("refused", false)
+        ("bad_frame", false)
     );
     let chat = helper.ask(r#"{"type":"send_chat","id":7,"text":"hi"}"#);
     assert_eq!(
@@ -482,4 +489,133 @@ fn a_script_that_disappears_is_an_unclean_stop() {
     assert_eq!(status.code(), Some(1));
     let (events, _) = talk(&state, &[HELLO]);
     assert_eq!(error(&events[1]), ("unclean_stop", false));
+}
+
+const STATUS: &str = r#"{"type":"status"}"#;
+
+fn irc_line(text: &str) -> String {
+    json!({"type": "irc_line", "text": text}).to_string()
+}
+
+#[test]
+fn the_helper_accepts_every_pace_within_the_limits() {
+    let (_root, state, _) = new_state();
+    for options in [
+        &["--burst", "1", "--interval", "10"][..],
+        &["--interval", "1", "--burst", "20"],
+        &["--burst", "4"],
+        &["--interval", "2"],
+    ] {
+        let mut helper = Helper::start_with(&state, options);
+        assert_eq!(helper.ask(HELLO)["type"], "hello", "{options:?}");
+        assert_eq!(helper.finish(), (vec![], 0));
+    }
+}
+
+#[test]
+fn irc_state_needs_a_prefix_or_null_and_room_for_a_line() {
+    let (_root, state, _) = new_state();
+    let mut helper = Helper::start(&state);
+    helper.ask(HELLO);
+    let missing = helper.ask(r#"{"type":"irc_state","connected":true,"target":"peer"}"#);
+    assert_eq!(error(&missing), ("bad_command", false));
+    let irc_state = |prefix_len: Value| {
+        json!({"type": "irc_state", "connected": true, "target": "peer", "prefix_len": prefix_len})
+            .to_string()
+    };
+    let too_long = helper.ask(&irc_state(json!(404)));
+    assert_eq!(error(&too_long), ("refused", false));
+    // These have no answer, so the next one is the status.
+    for prefix_len in [json!(null), json!(403)] {
+        writeln!(helper.input, "{}", irc_state(prefix_len)).unwrap();
+        assert_eq!(helper.ask(STATUS)["type"], "session");
+    }
+    assert_eq!(helper.finish(), (vec![], 0));
+}
+
+#[test]
+fn a_message_in_several_lines_belongs_to_no_session() {
+    let (_root, state, _) = new_state();
+    let frames = split(&[7; 1000], Room::new(None, "peer").unwrap()).unwrap();
+    assert_eq!(frames.len(), 4);
+    let mut lines = vec![HELLO.to_owned(), irc_line("just text")];
+    lines.extend(frames.iter().map(|frame| irc_line(frame.as_str())));
+    lines.insert(5, STATUS.to_owned());
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let (events, code) = talk(&state, &lines);
+    assert_eq!(events[1]["type"], "session");
+    assert_eq!(error(&events[2]), ("unknown_session", false));
+    assert_eq!((events.len(), code), (3, 0));
+}
+
+#[test]
+fn a_flood_of_forged_lines_gives_one_report() {
+    let (_root, state, _) = new_state();
+    let mut lines = vec![HELLO.to_owned()];
+    lines.extend((0..1000).map(|i| irc_line(&format!("chut1:secretword{i}"))));
+    lines.push(STATUS.to_owned());
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let (events, code) = talk(&state, &lines);
+    assert_eq!(error(&events[1]), ("bad_frame", false));
+    assert!(!events[1].to_string().contains("secretword"));
+    assert_eq!(events[2]["type"], "session");
+    assert_eq!((events.len(), code), (3, 0));
+}
+
+/// Lines that are nearly right, or not at all.
+fn any_line() -> impl Strategy<Value = String> {
+    let text = prop_oneof![
+        ".{0,40}",
+        "chut[0-9]{1,2}:.{0,40}",
+        "chut1:[A-Za-z0-9_-]{16}:[0-9]{1,2}:[0-9]{1,2}:[A-Za-z0-9_-]{1,40}",
+        (
+            prop::collection::vec(any::<u8>(), 1..600),
+            any::<prop::sample::Index>()
+        )
+            .prop_map(|(message, index)| {
+                let frames = split(&message, Room::new(None, "peer").unwrap()).unwrap();
+                index.get(&frames).as_str().to_owned()
+            }),
+    ];
+    prop_oneof![
+        4 => text.prop_map(|text| irc_line(&text)),
+        2 => (any::<bool>(), ".{0,20}", any::<Option<u16>>()).prop_map(
+            |(connected, target, prefix_len)| {
+                json!({"type": "irc_state", "connected": connected, "target": target,
+                    "prefix_len": prefix_len})
+                .to_string()
+            }
+        ),
+        2 => (any::<u64>(), ".{0,40}").prop_map(
+            |(id, text)| json!({"type": "send_chat", "id": id, "text": text}).to_string()
+        ),
+        1 => "[0-9a-f]{64}".prop_map(|digits| pin(&digits)),
+        1 => Just(r#"{"type":"start"}"#.to_owned()),
+        1 => Just(r#"{"type":"rekey"}"#.to_owned()),
+        1 => Just(HELLO.to_owned()),
+        // Any text but the end of a line, which JSON would not allow either.
+        2 => "[^\r\n]{0,80}",
+        1 => r#"\{"type":"[a-z_]{1,10}"(,"text":"[a-z]{0,5}")?\}"#
+            .prop_filter("shutdown is meant to end the helper", |line| !line.contains("shutdown")),
+    ]
+}
+
+proptest! {
+    // Every case starts the program.
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn no_line_or_command_stops_the_helper(lines in prop::collection::vec(any_line(), 1..60)) {
+        let (_root, state, _) = new_state();
+        let mut input = vec![HELLO];
+        input.extend(lines.iter().map(String::as_str));
+        input.push(STATUS);
+        let (events, code) = talk(&state, &input);
+        prop_assert_eq!(code, 0);
+        prop_assert_eq!(&events[events.len() - 1]["type"], "session");
+        for event in &events {
+            prop_assert_ne!(&event["type"], "send_line");
+            prop_assert_ne!(&event["fatal"], true);
+        }
+    }
 }

@@ -29,6 +29,14 @@ pub enum Code {
     UncleanStop,
     /// The file with the session is missing.
     SessionLost,
+    /// A line from IRC is damaged, or not exactly a frame.
+    BadFrame,
+    /// A line from IRC is of another version.
+    UnsupportedVersion,
+    /// A message belongs to no session.
+    UnknownSession,
+    /// The peer has not confirmed a control message for a while.
+    Unconfirmed,
 }
 
 /// An error with its code and a message for the user, which never holds secrets.

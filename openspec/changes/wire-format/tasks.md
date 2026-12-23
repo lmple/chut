@@ -25,12 +25,12 @@ removed once to see that a test fails.
 
 ## 4. Helper
 
-- [ ] 4.1 Read input in its own thread and wait for deadlines (D2); verify that all existing tests pass unchanged, that a panic while reading is still `internal` without its text, and that a timer fires without input
-- [ ] 4.2 Limit reports as in D7; verify that 1000 forged lines give one report and, a minute later, one count, without any received text
-- [ ] 4.3 Handle `irc_state` and `irc_line` (D8, API-3); verify null, missing and too long prefixes, that text without the marker is ignored, that a message in several lines gives `unknown_session`, and that a message put in the outbox by the test comes out as `send_line`
-- [ ] 4.4 Add `--burst` and `--interval` to `chut helper`; verify the limits, wrong and repeated arguments, and that `init` refuses them; document them in the README
-- [ ] 4.5 Send random lines and commands to the running helper; verify that it keeps answering `status`
-- [ ] 4.6 Verify `./check.sh` in a clean copy with only the jar and the fetched crates added, and that every row of D10 has a passing test
+- [x] 4.1 Read input in its own thread and wait for deadlines (D2); verify that all existing tests pass unchanged, that a panic while reading is still `internal` without its text, and that a timer fires without input
+- [x] 4.2 Limit reports as in D7; verify that 1000 forged lines give one report and, a minute later, one count, without any received text
+- [x] 4.3 Handle `irc_state` and `irc_line` (D8, API-3); verify null, missing and too long prefixes, that text without the marker is ignored, that a message in several lines gives `unknown_session`, and that a message put in the outbox by the test comes out as `send_line`
+- [x] 4.4 Add `--burst` and `--interval` to `chut helper`; verify the limits, wrong and repeated arguments, and that `init` refuses them; document them in the README
+- [x] 4.5 Send random lines and commands to the running helper; verify that it keeps answering `status`
+- [x] 4.6 Verify `./check.sh` in a clean copy with only the jar and the fetched crates added, and that every row of D10 has a passing test
 
 ## Workflow follow-up
 

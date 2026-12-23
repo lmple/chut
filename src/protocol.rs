@@ -1,6 +1,7 @@
 //! The JSON lines between the WeeChat script and the helper.
 
 use crate::error::{Code, Failure};
+use crate::frame::FrameText;
 use crate::identity::Fingerprint;
 use crate::pin::Role;
 use serde::{Deserialize, Serialize};
@@ -27,8 +28,10 @@ pub enum Command {
         connected: bool,
         /// The peer's nick.
         target: String,
-        /// How many bytes of a line the server adds.
-        prefix_len: u16,
+        /// How many bytes the server adds in front of a line, or null if the script does
+        /// not know it yet. Serde would also accept it missing without this attribute.
+        #[serde(deserialize_with = "Option::deserialize")]
+        prefix_len: Option<u16>,
     },
     /// The peer sent a line.
     IrcLine {
@@ -97,6 +100,11 @@ pub enum Event {
         /// Why.
         reason: &'static str,
     },
+    /// A line for the peer, and the only text that may be sent to IRC (API-6).
+    SendLine {
+        /// The line.
+        text: FrameText,
+    },
     /// Something failed.
     Error {
         /// Which kind of failure.
@@ -106,6 +114,17 @@ pub enum Event {
         /// Whether the helper exits.
         fatal: bool,
     },
+}
+
+impl Event {
+    /// An error after which the helper goes on.
+    pub fn warning(code: Code, message: impl Into<String>) -> Self {
+        Self::Error {
+            code,
+            message: message.into(),
+            fatal: false,
+        }
+    }
 }
 
 /// Where the session stands (API-5). There are no sessions yet.
@@ -248,7 +267,15 @@ mod tests {
                 Command::IrcState {
                     connected: true,
                     target: text(),
-                    prefix_len: 60,
+                    prefix_len: Some(60),
+                },
+            ),
+            (
+                r#"{"type":"irc_state","connected":false,"target":"a","prefix_len":null}"#,
+                Command::IrcState {
+                    connected: false,
+                    target: text(),
+                    prefix_len: None,
                 },
             ),
             (
@@ -312,7 +339,8 @@ mod tests {
                 wrong.push([good, &[good[i]]].concat());
                 for other in ["null", "[]", "{}", "-1", "1.5", "\"x\""] {
                     let is_text = ["text", "target"].contains(&good[i].0);
-                    if is_text && other.starts_with('"') {
+                    let may_be_null = good[i].0 == "prefix_len";
+                    if is_text && other.starts_with('"') || may_be_null && other == "null" {
                         continue;
                     }
                     let mut mistyped = good.to_vec();

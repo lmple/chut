@@ -99,6 +99,22 @@ fn wrong_arguments_change_nothing() {
         &["init", "--state-dir", ""],
         &["init", "--state-dir", "state", "extra"],
         &["init", "--other", "state"],
+        &["init", "--burst", "4"],
+        &["init", "--interval", "2"],
+        &["init", "--state-dir", "state", "--state-dir", "other"],
+        &["helper", "--burst"],
+        &["helper", "--burst", ""],
+        &["helper", "--burst", "0"],
+        &["helper", "--burst", "21"],
+        &["helper", "--burst", "260"],
+        &["helper", "--burst", "-1"],
+        &["helper", "--burst", "x"],
+        &["helper", "--interval", "0"],
+        &["helper", "--interval", "11"],
+        &["helper", "--interval", "1.5"],
+        &["helper", "--burst", "4", "--burst", "4"],
+        &["helper", "--interval", "2", "--interval", "2"],
+        &["helper", "--burst", "4", "--interval"],
     ] {
         let root = tempfile::tempdir().unwrap();
         let arguments: Vec<&OsStr> = arguments.iter().map(OsStr::new).collect();

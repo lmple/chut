@@ -4,8 +4,8 @@ End-to-end encrypted 1:1 chat over IRC for WeeChat, meant to replace FiSH. For
 two people with one device each.
 
 **Not audited, and not usable yet.** So far there is a specification, a
-model of it, and a program that can create an identity and pin a peer; there is
-no chat code. Do not rely on chut to protect anything.
+model of it, and a program that can create an identity, pin a peer and put received
+lines together again; there is no chat code. Do not rely on chut to protect anything.
 
 Known gap: messages are encrypted against a future quantum computer, but
 identities are not. Someone who can forge Ed25519 signatures could impersonate
@@ -25,9 +25,16 @@ cargo build --locked --release
 | Command | What it does |
 |---|---|
 | `chut init` | Creates your identity, once, and prints its fingerprint: 64 hexadecimal digits for your peer to pin |
-| `chut helper` | Talks JSON lines with the WeeChat script, which will start it. So far it only knows your identity and your peer's pin |
+| `chut helper` | Talks JSON lines with the WeeChat script, which will start it. So far it knows your identity and your peer's pin, and rebuilds received messages, but cannot read them |
 
-Both accept `--state-dir DIR` to use another directory.
+| Option | What it does |
+|---|---|
+| `--state-dir DIR` | Uses another directory; for both commands |
+| `--burst LINES` | `helper` only: sends at most this many IRC lines at once, 1 to 20 (default 4) |
+| `--interval SECONDS` | `helper` only: then sends one line every so many seconds, 1 to 10 (default 2) |
+
+Use a smaller burst or a longer interval if your IRC server disconnects you for flooding.
+Nothing is sent yet, so for now the last two options have no effect.
 
 The program is `target/release/chut`. Your identity and all chat state are in
 `$XDG_STATE_HOME/chut`, or `~/.local/state/chut`.

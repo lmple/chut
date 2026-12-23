@@ -103,6 +103,10 @@ fn neither_the_key_nor_chat_is_printed() {
         r#"{"type":"send_chat","id":1,"text":"secretword"}"#,
         r#"{"type":"send_chat","id":"1","text":"secretword"}"#,
         r#"{"type":"irc_line","text":"secretword"}"#,
+        r#"{"type":"irc_line","text":"chut1:secretword"}"#,
+        r#"{"type":"irc_line","text":"chut2:secretword"}"#,
+        r#"{"type":"irc_line","text":"chut1:DtxudxIw1RKz3Umx:1:1:secretword"}"#,
+        r#"{"type":"irc_state","connected":true,"target":"secretword","prefix_len":500}"#,
     ];
     all.extend(printed("helper", &state, &conversation));
     all.extend(printed("init", &state, &[]));
@@ -127,6 +131,8 @@ fn neither_the_key_nor_chat_is_printed() {
     for code in [
         "refused",
         "bad_command",
+        "bad_frame",
+        "unsupported_version",
         "session_lost",
         "state_exposed",
         "state_damaged",

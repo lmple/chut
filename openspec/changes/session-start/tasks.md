@@ -26,10 +26,10 @@ removed once to see that a test fails.
 
 ## 4. Rules
 
-- [ ] 4.1 `start` and offers (SES-5, SES-6, SES-7, D8); verify every scenario, in both orders of the two users
-- [ ] 4.2 Welcome, acknowledgement and switching (SES-10, SES-11, SES-17); verify every scenario, and that 1000 replayed Welcomes change nothing
-- [ ] 4.3 Expiry and repeated start (SES-26, SES-27); verify every scenario with a made-up clock
-- [ ] 4.4 Changing the pin and lost state (SES-2, SES-23, D10); verify every scenario, a kill between the two saves, and that a row that does not fit the role, the pin or the saved groups is damage (D3)
+- [x] 4.1 `start` and offers (SES-5, SES-6, SES-7, D8); verify every scenario, in both orders of the two users
+- [x] 4.2 Welcome, acknowledgement and switching (SES-10, SES-11, SES-17); verify every scenario, and that 1000 replayed Welcomes change nothing
+- [x] 4.3 Expiry and repeated start (SES-26, SES-27); verify every scenario with a made-up clock
+- [x] 4.4 Changing the pin and lost state (SES-2, SES-23, D10); verify every scenario, a kill between the two saves, and that a row that does not fit the role, the pin or the saved groups is damage (D3)
 
 ## 5. Helper
 

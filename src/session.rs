@@ -1,0 +1,617 @@
+//! The rules of a session: what a command or a message changes, and what follows from it.
+//!
+//! Every change is one transaction. The caller gets what to send and to tell only after
+//! it is saved, and a message that is refused changes nothing.
+
+use crate::error::{Code, Failure};
+use crate::identity::{Fingerprint, Identity};
+use crate::mls::{
+    self, CLOCK_DIFFERENCE, Content, Encrypted, Message, Mls, Refusal, UncheckedWelcome,
+};
+use crate::pin::{self, Role};
+use crate::protocol::{Event, SessionState};
+use crate::psk::Psk;
+use crate::store::{self, Store};
+use saved::{Control, Saved};
+use sha2::{Digest, Sha256};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+mod saved;
+
+/// The acknowledgement is sent again at most this often (SES-17).
+const ACK_PERIOD: Duration = Duration::from_secs(10);
+
+/// Until then, starting again sends the same offer again. Afterwards it makes a new one,
+/// because A may have refused this one without B's knowledge (SES-27).
+const OFFER_PERIOD: u64 = 10 * 60;
+
+/// The present, by both clocks.
+#[derive(Debug, Clone, Copy)]
+pub struct Now {
+    /// Seconds since 1970, which the user can change.
+    pub date: u64,
+    /// For short times.
+    pub instant: Instant,
+}
+
+/// What the helper has to do, in this order. Everything it depends on is saved.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// Tell the user.
+    Tell(Event),
+    /// Tell the user that a received message was refused, but not too often: anyone on
+    /// the network can cause this.
+    Refuse(Failure),
+    /// Send this again and again, instead of the message before.
+    Repeat(Vec<u8>),
+    /// Stop sending that message.
+    Confirmed,
+    /// Send this once.
+    Once(Vec<u8>),
+}
+
+/// Why something was not done.
+enum Stop {
+    /// The user or the peer did something that is not possible now.
+    Refused(Failure),
+    /// The helper must end.
+    Fatal(Failure),
+}
+
+impl From<mls::Error> for Stop {
+    fn from(error: mls::Error) -> Self {
+        match error {
+            mls::Error::Refused(refusal) => refusal.into(),
+            mls::Error::Failed(error) => Self::Fatal(not_saved(error)),
+        }
+    }
+}
+
+impl From<Refusal> for Stop {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(Failure::new(refusal.code(), refusal))
+    }
+}
+
+impl From<rusqlite::Error> for Stop {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Fatal(not_saved(error))
+    }
+}
+
+impl From<Stop> for Failure {
+    fn from(stop: Stop) -> Self {
+        match stop {
+            Stop::Refused(failure) | Stop::Fatal(failure) => failure,
+        }
+    }
+}
+
+fn not_saved(error: impl fmt::Display) -> Failure {
+    Failure::new(
+        Code::SaveFailed,
+        format!("the session cannot be read or saved, so chut stops: {error}"),
+    )
+}
+
+fn warning(failure: Failure) -> Effect {
+    Effect::Tell(failure.into())
+}
+
+fn is_too_far_ahead(date: u64, now: u64) -> bool {
+    matches!(mls::check_age(date, now), Err(Refusal::Ahead(_)))
+}
+
+/// The date of B's next offer. A only answers one that is newer than the last, unless
+/// that one was made with a wrong clock.
+fn next_date(last: Option<u64>, now: u64) -> u64 {
+    last.filter(|last| *last < now.saturating_add(CLOCK_DIFFERENCE))
+        .map_or(now, |last| now.max(last + 1))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Peer {
+    fingerprint: Fingerprint,
+    role: Role,
+}
+
+/// An offer that A has checked, but not answered.
+struct Heard {
+    message: Vec<u8>,
+    created: u64,
+}
+
+/// The session with the pinned peer. Its keys are never kept in memory.
+pub struct Session {
+    dir: PathBuf,
+    identity: Identity,
+    peer: Option<Peer>,
+    heard: Option<Heard>,
+    ack_sent: Option<Instant>,
+}
+
+impl Session {
+    /// Checks that what is saved belongs together.
+    pub fn open(
+        dir: &Path,
+        store: &Store,
+        identity: Identity,
+        peer: Option<Fingerprint>,
+    ) -> Result<Self, Failure> {
+        let own = identity.fingerprint();
+        let peer = peer
+            .map(|fingerprint| match Role::of(own, fingerprint) {
+                Some(role) => Ok(Peer { fingerprint, role }),
+                None => Err(Failure::new(
+                    Code::StateDamaged,
+                    "the pin is your own fingerprint",
+                )),
+            })
+            .transpose()?;
+        let session = Self {
+            dir: dir.to_owned(),
+            identity,
+            peer,
+            heard: None,
+            ack_sent: None,
+        };
+        session.check(store)?;
+        Ok(session)
+    }
+
+    fn check(&self, store: &Store) -> Result<(), Failure> {
+        let damaged = |reason: &dyn fmt::Display| {
+            let path = self.dir.join(store::FILE);
+            let message = format!("{} is damaged: {reason}", path.display());
+            Failure::new(Code::StateDamaged, message)
+        };
+        let reason = |stop| damaged(&Failure::from(stop));
+        let saved = self.saved(store).map_err(reason)?;
+        let fits = match (saved.peer, self.peer) {
+            // The pin may have changed since the session was deleted.
+            (None, _) => saved == Saved::default(),
+            (Some(saved_peer), Some(peer)) => {
+                saved_peer == *peer.fingerprint.as_bytes() && saved.fits(peer.role)
+            }
+            (Some(_), None) => false,
+        };
+        if !fits {
+            return Err(damaged(&"it does not belong to your identity and pin"));
+        }
+        let sessions = [saved.current, saved.next].into_iter().flatten();
+        let offers = u32::from(saved.next.is_none() && saved.control.is_some());
+        let (found, expected) = self
+            .read(store, |mls| {
+                let expected = sessions
+                    .map(|session| mls.epoch(session))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .len();
+                Ok((mls.saved()?, expected))
+            })
+            .map_err(reason)?;
+        if (usize::try_from(found.0).ok(), found.1) != (Some(expected), offers) {
+            return Err(damaged(&"it has keys that belong to nothing"));
+        }
+        Ok(())
+    }
+
+    fn saved(&self, store: &Store) -> Result<Saved, Stop> {
+        Ok(store.read(Saved::load)?)
+    }
+
+    fn read<T>(
+        &self,
+        store: &Store,
+        read: impl FnOnce(&Mls<'_>) -> Result<T, mls::Error>,
+    ) -> Result<T, Stop> {
+        store.read(|connection| Ok(read(&Mls::new(connection, &self.identity)?)?))
+    }
+
+    /// Saves everything that `act` changes, or nothing if it fails.
+    fn change<T>(
+        &self,
+        store: &mut Store,
+        act: impl FnOnce(&Mls<'_>, &mut Saved) -> Result<T, Stop>,
+    ) -> Result<T, Stop> {
+        store.save(|connection| {
+            let mut saved = Saved::load(connection)?;
+            let value = act(&Mls::new(connection, &self.identity)?, &mut saved)?;
+            saved.save(connection)?;
+            Ok(value)
+        })
+    }
+
+    /// The pre-shared key is read each time it is needed, so that the user can correct it.
+    fn psk(&self) -> Result<Option<Psk>, Stop> {
+        Psk::load(&self.dir).map_err(|failure| match failure.code {
+            Code::Refused => Stop::Refused(failure),
+            _ => Stop::Fatal(failure),
+        })
+    }
+
+    /// The state of the session, as an event.
+    pub fn status(&self, store: &Store) -> Result<Event, Failure> {
+        Ok(self.describe(store)?)
+    }
+
+    fn describe(&self, store: &Store) -> Result<Event, Stop> {
+        let saved = self.saved(store)?;
+        let state = match self.peer {
+            Some(peer) if saved.starting => match peer.role {
+                Role::A if saved.next.is_some() => SessionState::Welcoming,
+                Role::A => SessionState::WaitingForOffer,
+                Role::B => SessionState::Offered,
+            },
+            _ if saved.current.is_some() => SessionState::Active,
+            _ => SessionState::None,
+        };
+        let epoch = saved
+            .current
+            .map(|session| self.read(store, |mls| mls.epoch(session)))
+            .transpose()?;
+        Ok(Event::Session {
+            state,
+            epoch,
+            chat_paused: saved.starting,
+        })
+    }
+
+    /// What to send after the helper has started.
+    pub fn resume(&mut self, store: &mut Store, now: Now) -> Result<Vec<Effect>, Failure> {
+        let mut effects = self.expire(store, now)?;
+        let saved = self.saved(store)?;
+        effects.extend(saved.control.map(|control| Effect::Repeat(control.message)));
+        Ok(effects)
+    }
+
+    /// Gives up an offer or a Welcome that is too old. To be called before anything is
+    /// sent; the commands and messages below do it themselves.
+    pub fn expire(&mut self, store: &mut Store, now: Now) -> Result<Vec<Effect>, Failure> {
+        let saved = self.saved(store)?;
+        let is_expired = saved
+            .control
+            .is_some_and(|control| mls::check_age(control.date, now.date) == Err(Refusal::Expired));
+        if !is_expired {
+            return Ok(Vec::new());
+        }
+        self.change(store, |mls, saved| {
+            delete_start(mls, saved)?;
+            saved.starting = false;
+            Ok(())
+        })?;
+        let message = "your start command has expired, because your peer has not answered for 12 \
+                       weeks. You and your peer must both run start again";
+        Ok(vec![
+            Effect::Confirmed,
+            Effect::Tell(Event::warning(Code::Expired, message)),
+            Effect::Tell(self.status(store)?),
+        ])
+    }
+
+    /// The user agrees to one new session.
+    pub fn start(&mut self, store: &mut Store, now: Now) -> Result<Vec<Effect>, Failure> {
+        let Some(peer) = self.peer else {
+            let message = "pin your peer's fingerprint before you start a session";
+            return Ok(vec![warning(Failure::new(Code::Refused, message))]);
+        };
+        let mut effects = self.expire(store, now)?;
+        let started = match peer.role {
+            Role::A => self.start_a(store, peer, now),
+            Role::B => self.start_b(store, peer, now),
+        };
+        match started {
+            Ok(more) => effects.extend(more),
+            Err(Stop::Refused(failure)) => effects.push(warning(failure)),
+            Err(Stop::Fatal(failure)) => return Err(failure),
+        }
+        effects.push(Effect::Tell(self.status(store)?));
+        Ok(effects)
+    }
+
+    fn start_a(&mut self, store: &mut Store, peer: Peer, now: Now) -> Result<Vec<Effect>, Stop> {
+        let psk = self.psk()?;
+        let saved = self.saved(store)?;
+        if let (Some(welcome), Some(offer)) = (saved.control, saved.answered_offer) {
+            // With a wrong date or another key, B can never accept this Welcome (SES-27).
+            return if is_too_far_ahead(welcome.date, now.date)
+                || saved.psk_used != psk.as_ref().map(Psk::digest)
+            {
+                self.answer(store, peer, &offer, now)
+            } else {
+                Ok(vec![Effect::Repeat(welcome.message)])
+            };
+        }
+        let mut effects = Vec::new();
+        if let Some(offer) = self.heard.take() {
+            match self.answer(store, peer, &offer.message, now) {
+                // It is perhaps too old by now. The user has agreed all the same.
+                Err(Stop::Refused(failure)) => effects.push(warning(failure)),
+                result => return result,
+            }
+        }
+        self.change(store, |_, saved| {
+            saved.peer = Some(*peer.fingerprint.as_bytes());
+            saved.starting = true;
+            Ok(())
+        })?;
+        Ok(effects)
+    }
+
+    fn start_b(&mut self, store: &mut Store, peer: Peer, now: Now) -> Result<Vec<Effect>, Stop> {
+        // It is needed only later, but the user should not have to wait for the error.
+        self.psk()?;
+        if let Some(offer) = self.saved(store)?.control
+            && !is_too_far_ahead(offer.date, now.date)
+            && now.date.saturating_sub(offer.date) <= OFFER_PERIOD
+        {
+            return Ok(vec![Effect::Repeat(offer.message)]);
+        }
+        let offer = self.change(store, |mls, saved| {
+            delete_start(mls, saved)?;
+            let date = next_date(saved.newest_offer, now.date);
+            let message = mls.make_offer(date)?;
+            saved.peer = Some(*peer.fingerprint.as_bytes());
+            saved.starting = true;
+            saved.newest_offer = Some(date);
+            saved.control = Some(Control {
+                message: message.clone(),
+                date,
+            });
+            Ok(message)
+        })?;
+        Ok(vec![Effect::Repeat(offer)])
+    }
+
+    /// A: answers an offer, instead of the one before. The user must have agreed.
+    fn answer(
+        &mut self,
+        store: &mut Store,
+        peer: Peer,
+        message: &[u8],
+        now: Now,
+    ) -> Result<Vec<Effect>, Stop> {
+        let Message::Offer(offer) = mls::read(message)? else {
+            return Err(Stop::Fatal(not_saved("a saved offer is not one")));
+        };
+        let psk = self.psk()?;
+        let welcome = self.change(store, |mls, saved| {
+            let offer = mls.check_offer(*offer, peer.fingerprint, now.date)?;
+            delete_start(mls, saved)?;
+            let (session, welcome) = mls.answer(&offer, psk.as_ref(), now.date)?;
+            saved.peer = Some(*peer.fingerprint.as_bytes());
+            saved.starting = true;
+            saved.next = Some(session);
+            saved.newest_offer = Some(offer.created());
+            saved.answered_offer = Some(message.to_vec());
+            saved.psk_used = psk.as_ref().map(Psk::digest);
+            saved.control = Some(Control {
+                message: welcome.clone(),
+                date: now.date,
+            });
+            Ok(welcome)
+        })?;
+        self.heard = None;
+        Ok(vec![Effect::Repeat(welcome)])
+    }
+
+    /// Handles a complete message from the network.
+    pub fn receive(
+        &mut self,
+        store: &mut Store,
+        message: &[u8],
+        now: Now,
+    ) -> Result<Vec<Effect>, Failure> {
+        let mut effects = self.expire(store, now)?;
+        let before = self.status(store)?;
+        match self.accept(store, message, now) {
+            Ok(more) => effects.extend(more),
+            Err(Stop::Refused(failure)) => effects.push(Effect::Refuse(failure)),
+            Err(Stop::Fatal(failure)) => return Err(failure),
+        }
+        let after = self.status(store)?;
+        if after != before {
+            effects.push(Effect::Tell(after));
+        }
+        Ok(effects)
+    }
+
+    fn accept(&mut self, store: &mut Store, message: &[u8], now: Now) -> Result<Vec<Effect>, Stop> {
+        let peer = self.peer.ok_or(Refusal::UnknownSession)?;
+        let saved = self.saved(store)?;
+        let hash = Sha256::digest(message).into();
+        if saved.accepted == Some(hash) {
+            return Ok(self.acknowledge_again(saved, now));
+        }
+        match mls::read(message)? {
+            Message::Encrypted(encrypted) => self.decrypt(store, peer, *encrypted, hash),
+            Message::Welcome(welcome) if peer.role == Role::B && saved.starting => {
+                self.join(store, peer, welcome, hash, now)
+            }
+            Message::Welcome(_) => {
+                Err(Refusal::Invalid("a Welcome does not answer your waiting offer").into())
+            }
+            Message::Offer(_) if saved.next.is_some() && saved.answers(message) => Ok(Vec::new()),
+            Message::Offer(offer) => {
+                let created = self
+                    .read(store, |mls| {
+                        Ok(mls.check_offer(*offer, peer.fingerprint, now.date)?)
+                    })?
+                    .created();
+                if peer.role == Role::B {
+                    return Err(Refusal::Invalid("offers are made by your side only").into());
+                }
+                let message = message.to_vec();
+                self.hear(store, peer, saved, Heard { message, created }, now)
+            }
+        }
+    }
+
+    /// B: the peer sends the accepted Welcome again if it did not get our answer.
+    fn acknowledge_again(&mut self, saved: Saved, now: Now) -> Vec<Effect> {
+        let is_early = self
+            .ack_sent
+            .is_some_and(|sent| now.instant < sent + ACK_PERIOD);
+        match saved.ack {
+            // After starting again, the old session is of no use to the peer.
+            Some(ack) if !saved.starting && !is_early => {
+                self.ack_sent = Some(now.instant);
+                vec![Effect::Once(ack)]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// A: answers a valid offer if the user has agreed, or tells the user about it.
+    fn hear(
+        &mut self,
+        store: &mut Store,
+        peer: Peer,
+        saved: Saved,
+        offer: Heard,
+        now: Now,
+    ) -> Result<Vec<Effect>, Stop> {
+        let is_newer = saved.newest_offer.is_none_or(|last| last < offer.created);
+        // The answer to this one has expired, or it would have been ignored before.
+        if !is_newer && !saved.answers(&offer.message) {
+            let reason = "your peer's offer is older than one that you have already answered";
+            return Err(Refusal::Invalid(reason).into());
+        }
+        if saved.starting {
+            let result = self.answer(store, peer, &offer.message, now);
+            if result.is_err() {
+                // Perhaps only the user's pre-shared key has to be corrected.
+                self.heard = Some(offer);
+            }
+            return result;
+        }
+        let is_known = |heard: &Heard| heard.created >= offer.created;
+        if self.heard.as_ref().is_some_and(is_known) {
+            return Ok(Vec::new());
+        }
+        let event = Event::Offer {
+            fingerprint: peer.fingerprint,
+            created: offer.created,
+        };
+        self.heard = Some(offer);
+        Ok(vec![Effect::Tell(event)])
+    }
+
+    /// B: installs the session of a Welcome.
+    fn join(
+        &mut self,
+        store: &mut Store,
+        peer: Peer,
+        welcome: UncheckedWelcome,
+        hash: [u8; 32],
+        now: Now,
+    ) -> Result<Vec<Effect>, Stop> {
+        let psk = self.psk()?;
+        let ack = self.change(store, |mls, saved| {
+            let session = mls.join(welcome, peer.fingerprint, psk.as_ref(), now.date)?;
+            let ack = mls.acknowledge(session)?;
+            if let Some(old) = saved.current.replace(session) {
+                mls.delete_session(old)?;
+            }
+            saved.starting = false;
+            // Joining has deleted the keys of the offer.
+            saved.control = None;
+            saved.accepted = Some(hash);
+            saved.ack = Some(ack.clone());
+            Ok(ack)
+        })?;
+        self.ack_sent = Some(now.instant);
+        Ok(vec![Effect::Confirmed, Effect::Once(ack)])
+    }
+
+    fn decrypt(
+        &mut self,
+        store: &mut Store,
+        peer: Peer,
+        message: Encrypted,
+        hash: [u8; 32],
+    ) -> Result<Vec<Effect>, Stop> {
+        const UNKNOWN: Refusal = Refusal::Invalid("this version of chut does not know its kind");
+        let session = message.session().ok_or(Refusal::UnknownSession)?;
+        self.change(store, |mls, saved| {
+            let confirms = saved.next == Some(session);
+            if !confirms && saved.current != Some(session) {
+                return Err(Refusal::UnknownSession.into());
+            }
+            let content = mls.decrypt(message)?;
+            if confirms {
+                // Only B can have sent it, whatever it says.
+                if let Some(old) = saved.current.replace(session) {
+                    mls.delete_session(old)?;
+                }
+                saved.next = None;
+                saved.starting = false;
+                saved.control = None;
+                saved.psk_used = None;
+                saved.answered_offer = None;
+            } else if (peer.role, content) != (Role::A, Content::Acknowledgement) {
+                return Err(UNKNOWN.into());
+            }
+            saved.accepted = Some(hash);
+            let mut effects = Vec::new();
+            if confirms {
+                effects.push(Effect::Confirmed);
+            }
+            if content == Content::Unknown {
+                effects.push(Effect::Refuse(Failure::new(UNKNOWN.code(), UNKNOWN)));
+            }
+            Ok(effects)
+        })
+    }
+
+    /// Trusts another peer. The session belongs to the old one, so it is deleted first.
+    pub fn pin(
+        &mut self,
+        store: &mut Store,
+        fingerprint: Fingerprint,
+    ) -> Result<Vec<Effect>, Failure> {
+        let Some(role) = Role::of(self.identity.fingerprint(), fingerprint) else {
+            let message = "this is your own fingerprint; pin your peer's";
+            return Ok(vec![warning(Failure::new(Code::Refused, message))]);
+        };
+        let pinned = Effect::Tell(Event::Pinned { fingerprint, role });
+        let peer = Some(Peer { fingerprint, role });
+        if self.peer == peer {
+            return Ok(vec![pinned]);
+        }
+        let before = self.status(store)?;
+        self.change(store, |mls, saved| {
+            delete_start(mls, saved)?;
+            if let Some(session) = saved.current {
+                mls.delete_session(session)?;
+            }
+            *saved = Saved::default();
+            Ok(())
+        })?;
+        pin::save(&self.dir, fingerprint).map_err(not_saved)?;
+        self.peer = peer;
+        self.heard = None;
+        self.ack_sent = None;
+        let mut effects = vec![Effect::Confirmed, pinned];
+        let after = self.status(store)?;
+        if after != before {
+            effects.push(Effect::Tell(after));
+        }
+        Ok(effects)
+    }
+}
+
+/// Deletes the waiting offer or Welcome and its keys.
+fn delete_start(mls: &Mls<'_>, saved: &mut Saved) -> Result<(), Stop> {
+    match (saved.next.take(), saved.control.take()) {
+        (Some(session), _) => mls.delete_session(session)?,
+        (None, Some(offer)) => mls.delete_offer(&offer.message)?,
+        (None, None) => {}
+    }
+    saved.psk_used = None;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

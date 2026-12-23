@@ -82,6 +82,13 @@ pub enum Event {
         /// This side's role.
         role: Role,
     },
+    /// The peer wants a new session, and the user has not agreed yet.
+    Offer {
+        /// The peer's fingerprint.
+        fingerprint: Fingerprint,
+        /// When the peer made the offer, in seconds since 1970.
+        created: u64,
+    },
     /// The state of the session.
     Session {
         /// Where the session stands.
@@ -116,6 +123,12 @@ pub enum Event {
     },
 }
 
+impl From<Failure> for Event {
+    fn from(failure: Failure) -> Self {
+        Self::warning(failure.code, failure.message)
+    }
+}
+
 impl Event {
     /// An error after which the helper goes on.
     pub fn warning(code: Code, message: impl Into<String>) -> Self {
@@ -127,12 +140,20 @@ impl Event {
     }
 }
 
-/// Where the session stands (API-5). There are no sessions yet.
+/// Where the session stands (API-5).
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionState {
     /// There is no session.
     None,
+    /// A: the user has started, and there is no offer to answer yet.
+    WaitingForOffer,
+    /// B: the user has started, and A has not answered the offer.
+    Offered,
+    /// A: the offer is answered, and B has not confirmed the new session.
+    Welcoming,
+    /// There is a session.
+    Active,
 }
 
 /// What happened to chat (API-7).

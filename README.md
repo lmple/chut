@@ -3,9 +3,9 @@
 End-to-end encrypted 1:1 chat over IRC for WeeChat, meant to replace FiSH. For
 two people with one device each.
 
-**Not audited, and not usable yet.** So far there is a specification and a
-model of it; there is no chat code. Do not rely on chut to protect
-anything.
+**Not audited, and not usable yet.** So far there is a specification, a
+model of it, and a program that can create an identity; there is no chat code.
+Do not rely on chut to protect anything.
 
 Known gap: messages are encrypted against a future quantum computer, but
 identities are not. Someone who can forge Ed25519 signatures could impersonate
@@ -19,6 +19,29 @@ Needs Rust 1.94 or newer and a C compiler, for the bundled SQLite.
 cargo fetch --locked
 cargo build --locked --release
 ```
+
+## Use
+
+| Command | What it does |
+|---|---|
+| `chut init` | Creates your identity, once, and prints its fingerprint: 64 hexadecimal digits for your peer to pin |
+
+It accepts `--state-dir DIR` to use another directory.
+
+The program is `target/release/chut`. Your identity and all chat state are in
+`$XDG_STATE_HOME/chut`, or `~/.local/state/chut`.
+
+**The state is not encrypted.** Whoever can copy that directory can impersonate you
+and read messages for as long as the copied keys are valid.
+
+- Use full-disk encryption, and leave the directory out of backups and syncing.
+- Never restore an old copy of it. That is unsupported, and could make chut encrypt
+  two messages with the same key.
+- chut refuses to run if other users can access the directory.
+- Deleted keys are overwritten, but SSDs, snapshots and some file systems can keep old
+  copies.
+- Protection against a power cut relies on SQLite and on a disk that writes when told
+  to. It was tested by killing the program, not by cutting the power.
 
 ## Checks
 

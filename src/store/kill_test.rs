@@ -314,7 +314,7 @@ fn use_small_cache(store: &Store) {
 }
 
 /// Makes every changed row a point at which the child can be killed.
-fn add_points(store: &mut Store) {
+pub(crate) fn add_points(store: &mut Store) {
     use_small_cache(store);
     store
         .connection

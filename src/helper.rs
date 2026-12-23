@@ -1,5 +1,6 @@
 //! The helper process: reads commands, saves changes, then reports them.
 
+use crate::crash;
 use crate::error::{Code, Failure};
 use crate::identity::{self, Fingerprint, Identity};
 use crate::network::{Network, Received};
@@ -91,7 +92,9 @@ fn emit(output: &mut impl Write, event: &Event) -> Result<(), Ended> {
         .map_err(|error| Failure::new(Code::Internal, format!("cannot report: {error}")))?;
     writeln!(output, "{line}")
         .and_then(|()| output.flush())
-        .map_err(Ended::Disconnected)
+        .map_err(Ended::Disconnected)?;
+    crash::point();
+    Ok(())
 }
 
 fn not_saved(error: impl std::fmt::Display) -> Failure {
@@ -402,6 +405,9 @@ fn run_with(
         }
     }
 }
+
+#[cfg(test)]
+mod both_sides_test;
 
 #[cfg(test)]
 mod tests {

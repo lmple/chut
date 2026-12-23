@@ -90,6 +90,17 @@ impl Running {
         writeln!(self.input, "{command}").unwrap();
     }
 
+    fn hear(&mut self, lines: &[String]) {
+        for line in lines {
+            self.say(&irc_line(line));
+        }
+    }
+
+    fn reconnect(&mut self) {
+        self.say(&CONNECTED.replace("true", "false"));
+        self.say(CONNECTED);
+    }
+
     fn event(&self) -> Value {
         self.events.recv_timeout(PATIENCE).unwrap()
     }
@@ -303,6 +314,68 @@ fn the_same_bytes_are_sent_after_a_restart_and_the_start_stays_open() {
         connect(&mut a, &mut b),
         [vec![active.clone()], vec![active]]
     );
+}
+
+/// What arrives of these lines the first time: not all, from last to first, and twice.
+fn badly(lines: &[String]) -> Vec<String> {
+    let arriving = lines.iter().enumerate().filter(|(i, _)| i % 3 != 1);
+    let backwards = arriving.rev().map(|(_, line)| line.clone());
+    backwards.flat_map(|line| [line.clone(), line]).collect()
+}
+
+/// The other lines, when all are sent again.
+fn missing(lines: &[String]) -> Vec<String> {
+    let arrived = badly(lines);
+    let missing = lines.iter().filter(|line| !arrived.contains(line));
+    missing.cloned().collect()
+}
+
+#[test]
+fn lost_shuffled_and_doubled_lines_still_give_a_session() {
+    let (user_a, user_b) = User::pair();
+    let (mut a, mut b) = (user_a.run(FAST), user_b.run(FAST));
+    for side in [&mut a, &mut b] {
+        side.say(CONNECTED);
+        side.say(START);
+        side.event();
+    }
+    let offer = b.message();
+    a.hear(&badly(&offer));
+    a.say(STATUS);
+    assert_eq!(a.event(), session("waiting_for_offer", None, true));
+    // Sooner than after 30 seconds, it is sent again only after a new connection.
+    b.reconnect();
+    assert_eq!(b.message(), offer);
+    a.hear(&missing(&offer));
+    assert_eq!(a.event(), session("welcoming", None, true));
+
+    let welcome = a.message();
+    b.hear(&badly(&welcome));
+    b.say(STATUS);
+    assert_eq!(b.event(), session("offered", None, true));
+    // A's burst is used up, unless it starts again.
+    a.finish();
+    let mut a = user_a.run(FAST);
+    a.say(CONNECTED);
+    assert_eq!(a.message(), welcome);
+    b.hear(&missing(&welcome));
+    let active = session("active", Some(1), false);
+    assert_eq!(b.event(), active);
+
+    // The acknowledgement is lost. Without a restart, the next one takes 10 seconds.
+    let ack = b.message();
+    for side in [a, b] {
+        side.finish();
+    }
+    let (mut a, mut b) = (user_a.run(FAST), user_b.run(FAST));
+    a.say(CONNECTED);
+    b.say(CONNECTED);
+    let again = a.message();
+    assert_eq!(again, welcome);
+    b.hear(&again);
+    assert_eq!(b.message(), ack);
+    a.hear(&ack);
+    assert_eq!(a.event(), active);
 }
 
 #[test]

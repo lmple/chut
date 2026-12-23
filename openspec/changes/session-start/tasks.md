@@ -40,10 +40,10 @@ removed once to see that a test fails.
 
 ## 6. Both sides together
 
-- [ ] 6.1 Connect two running helpers through a channel that loses, reorders and repeats lines; verify that both reach the same session, and record the real numbers of lines
-- [ ] 6.2 Kill either helper at every write during a start; verify that both reach the same session after a restart, and that no line was sent before its state was saved
-- [ ] 6.3 Search everything printed for the identity key, the PSK and session secrets; verify that none appears
-- [ ] 6.4 Verify `./check.sh` in a clean copy with only the jar and the fetched crates added, and that every row of D13 has a passing test
+- [x] 6.1 Connect two running helpers through a channel that loses, reorders and repeats lines; verify that both reach the same session, and record the real numbers of lines
+- [x] 6.2 Kill either helper at every write during a start; verify that both reach the same session after a restart, and that no line was sent before its state was saved
+- [x] 6.3 Search everything printed for the identity key, the PSK and session secrets; verify that none appears
+- [x] 6.4 Verify `./check.sh` in a clean copy with only the jar and the fetched crates added, and that every row of D13 has a passing test
 
 ## Workflow follow-up
 

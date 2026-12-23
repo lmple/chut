@@ -287,7 +287,7 @@ fn configure(connection: &Connection) -> Result<(), StoreError> {
 }
 
 #[cfg(test)]
-mod kill_test;
+pub(crate) mod kill_test;
 
 #[cfg(test)]
 mod tests {

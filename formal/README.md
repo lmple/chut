@@ -1,9 +1,10 @@
 # Model of the chut session
 
 A TLA+ model of the session state machine in
-`openspec/changes/session-protocol/`. It models our state machine and treats MLS
+`openspec/specs/session-lifecycle/`. It models our state machine and treats MLS
 as ideal, so it says nothing about the secrecy of MLS. What it leaves out, and why
-it is built this way, is in that change's `design.md`, D9 to D11.
+it is built this way, is in D9 to D11 of
+`openspec/changes/archive/2026-12-23-session-protocol/design.md`.
 
 | File | Content |
 |---|---|

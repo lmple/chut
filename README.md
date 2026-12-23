@@ -26,5 +26,6 @@ curl --fail --location --output tools/tla2tools.jar https://github.com/tlaplus/t
 | `./check.sh` | Validates the specs and runs TLC on every configuration in `formal/`; takes 6 to 7 minutes on 16 cores |
 | `./tests/check_test.sh` | Tests `check.sh` itself |
 
-The specification is in `openspec/changes/session-protocol/`. What the model
-checks, its bounds and what remains unproven are in `formal/README.md`.
+The specification is in `openspec/specs/`, and the design behind it in
+`openspec/changes/archive/2026-12-23-session-protocol/design.md`. What the model checks,
+its bounds and what remains unproven are in `formal/README.md`.

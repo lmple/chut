@@ -1,6 +1,6 @@
 ---- MODULE Session ----
 \* The chut session: starting, chat, key updates and commits between two peers
-\* over a channel the attacker controls. See design.md, D9, for what is left out.
+\* over a channel the attacker controls. See formal/README.md for what is left out.
 \*
 \* MLS is ideal: a message is accepted only by someone who holds the keys of the
 \* epoch it was made in, and an epoch is identified by the commits that led to it.

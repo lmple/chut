@@ -1,0 +1,254 @@
+# session-lifecycle Specification
+
+## Purpose
+
+Defines how two pinned identities establish, use, update and replace one
+end-to-end encrypted session over a channel that may lose, reorder, replay,
+modify or inject anything.
+
+## Requirements
+
+### Requirement: SES-1 Pinned identities
+Each side SHALL have one long-term Ed25519 identity key, whose fingerprint is the SHA-256 of the public key. The helper MUST refuse to start a session until the user has pinned the peer's fingerprint, and MUST accept handshake messages only from the pinned key. Supports INV-2.
+
+#### Scenario: No pin yet
+- **WHEN** the user asks to start a session and no peer fingerprint is pinned
+- **THEN** the helper refuses, sends nothing, and reports that a fingerprint must be pinned first
+
+#### Scenario: Offer from another key
+- **WHEN** a correctly signed offer arrives from a key that is not pinned
+- **THEN** the helper refuses it, reports the fingerprint it saw, and changes no state
+
+### Requirement: SES-2 Changing the pin
+Replacing a pinned fingerprint SHALL require its own explicit command, separate from starting a session. It MUST delete the existing session, because that session belongs to the old identity. Supports INV-2.
+
+#### Scenario: Peer lost its identity key
+- **WHEN** the peer sends an offer signed by a new key and the user runs the start command
+- **THEN** no session is created until the user has pinned the new fingerprint
+
+#### Scenario: Pin replaced
+- **WHEN** the user pins a different fingerprint
+- **THEN** the old session is deleted and the helper reports that a new session must be started
+
+### Requirement: SES-3 Roles
+The side whose fingerprint is lower, compared as bytes, SHALL be role A and the other role B. The helper MUST refuse a peer whose fingerprint equals its own. Supports INV-2.
+
+#### Scenario: Both sides agree on roles
+- **WHEN** both users have pinned each other's fingerprint
+- **THEN** exactly one helper reports role A and the other reports role B
+
+#### Scenario: Own fingerprint pinned
+- **WHEN** the user pins their own fingerprint
+- **THEN** the helper refuses it
+
+### Requirement: SES-4 One ciphersuite
+Sessions SHALL use only MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519 (0x0011). The suite MUST NOT be negotiated, and an offer or Welcome for any other suite MUST be refused and reported. Supports INV-2.
+
+#### Scenario: Different suite offered
+- **WHEN** an offer signed by the pinned key names another suite
+- **THEN** the helper refuses it, reports the suite, and does not fall back
+
+### Requirement: SES-5 Consent from both users
+A session, first or replacement, SHALL be created only after both users have run the start command. On each side, one start command SHALL allow at most one session to be installed there, and stays open until that happens. Receiving a message MUST NOT count as consent. Supports INV-2.
+
+#### Scenario: Only B's user has started
+- **WHEN** a valid offer from B arrives and A's user has not run start
+- **THEN** A reports that B wants a new session, keeps its state, and sends nothing
+
+#### Scenario: Only A's user has started
+- **WHEN** A's user runs start and no offer has arrived
+- **THEN** A sends nothing, waits, and reports that B's user must run start too
+
+#### Scenario: Offer replayed after the session is installed
+- **WHEN** an old offer from B is replayed while A has a session and no open start command
+- **THEN** A keeps its session and sends no Welcome
+
+#### Scenario: B starts again before A has a confirmation
+- **WHEN** A has answered an offer, B's confirmation has not arrived, and B's user runs start again
+- **THEN** A answers the newer offer without another command, and installs one session for its one start command
+
+### Requirement: SES-6 Offer
+When B's user runs start, B SHALL send an offer: an MLS KeyPackage signed by its identity key and carrying a signed creation time later than that of any earlier offer it remembers. Running start again while an offer is waiting MUST resend the same offer. Supports INV-2, INV-3.
+
+#### Scenario: Start repeated
+- **WHEN** B's user runs start twice before a Welcome arrives
+- **THEN** B sends the same offer again and creates no second one
+
+### Requirement: SES-7 Newest offer wins
+While A has an open start command, it SHALL answer an offer that is newer, by its creation time, than every offer it has answered before, and MUST ignore any other. A newer offer MUST replace an unconfirmed Welcome. Supports INV-2, INV-5.
+
+#### Scenario: Old offer replayed first
+- **WHEN** an old offer is replayed to A before B's current offer arrives
+- **THEN** A may answer the old one, and replaces that answer when the current offer arrives
+
+#### Scenario: Old offer replayed afterwards
+- **WHEN** A is answering B's current offer and an older one is replayed
+- **THEN** A ignores the older one
+
+#### Scenario: B's clock moved backwards
+- **WHEN** an offer is not newer than the newest one A has answered and is not identical to it
+- **THEN** A ignores it and reports that B's offer is older than one already answered
+
+### Requirement: SES-8 Welcome checks
+B SHALL accept a Welcome only if it answers B's waiting offer, is signed by the pinned key, uses the fixed suite, and describes a group of exactly the two pinned identities. Any other Welcome MUST be rejected without changing state. Supports INV-2, INV-4.
+
+#### Scenario: Welcome without a waiting offer
+- **WHEN** a Welcome arrives and B has no waiting offer that it answers
+- **THEN** B rejects it and keeps its state
+
+#### Scenario: Extra member
+- **WHEN** a Welcome describes a group with a third member
+- **THEN** B rejects it, reports it, and keeps its waiting offer
+
+### Requirement: SES-9 Optional pre-shared key
+If a PSK is configured, the session SHALL include it through MLS's external PSK mechanism, and B MUST refuse a Welcome that omits it. If none is configured, B MUST refuse a Welcome that names one. The PSK MUST be at least 32 bytes and its public ID MUST NOT be derived from it. Supports INV-2.
+
+#### Scenario: PSK on B only
+- **WHEN** B has a PSK and receives a Welcome that names none
+- **THEN** B refuses it and reports that A has no PSK configured
+
+#### Scenario: PSK on A only
+- **WHEN** B has no PSK and receives a Welcome that names one
+- **THEN** B refuses it and reports that a PSK is required
+
+#### Scenario: Different PSKs
+- **WHEN** both sides have a PSK but the values differ
+- **THEN** B refuses the Welcome, reports a possible PSK mismatch, and no session is installed
+
+### Requirement: SES-10 Switching sessions
+A SHALL keep its old session until it authenticates a message from B in the new one, and only then install the new session and delete the old. B SHALL install the new session and delete the old when it accepts the Welcome. Supports INV-2, INV-4.
+
+#### Scenario: Welcome never arrives
+- **WHEN** A has sent a Welcome and B has not confirmed it
+- **THEN** A still has its old session and keeps resending the Welcome
+
+#### Scenario: B confirms
+- **WHEN** A authenticates B's first message in the new session
+- **THEN** A installs the new session, deletes the old one, and reports the change
+
+### Requirement: SES-11 Old session while starting
+After its user runs start, a side SHALL send no chat in the old session and MUST ignore the old session's control messages. It SHALL still decrypt and show chat that arrives in it. Supports INV-1, INV-2.
+
+#### Scenario: Peer has not started yet
+- **WHEN** B's user has run start and A sends chat in the old session
+- **THEN** B shows that chat, and B's own chat stays queued
+
+### Requirement: SES-12 Only role A commits
+Only role A SHALL create commits. A MUST reject every commit it receives. B MUST reject a commit unless it comes from A and changes nothing but key material: no member, identity, PSK, suite or extension change. External commits and external proposals MUST be rejected. Supports INV-2, INV-4.
+
+#### Scenario: Commit from B
+- **WHEN** A receives a commit signed by B
+- **THEN** A rejects and reports it, and its epoch does not change
+
+#### Scenario: Commit that changes membership
+- **WHEN** B receives a commit from A that adds or removes a member
+- **THEN** B rejects and reports it, and its epoch does not change
+
+### Requirement: SES-13 Key update
+To replace keys, B SHALL send an update proposal, and A SHALL answer it with a commit that also replaces A's own keys. On a request from its own user, A SHALL commit without a proposal, replacing only its own keys. A MUST NOT create a commit while an earlier one is unconfirmed. Supports INV-2, INV-3.
+
+#### Scenario: Full update
+- **WHEN** B proposes an update and no message is lost
+- **THEN** both sides reach the next epoch, both sides' keys are new, and both report the update
+
+#### Scenario: Update already running
+- **WHEN** a user asks for an update while one is unconfirmed
+- **THEN** the helper refuses and reports that an update is in progress
+
+### Requirement: SES-14 Update schedule
+B's helper SHALL start an update by itself when 24 hours have passed since the last one and no chat was sent or received for 5 minutes. Either user can also ask for one. Every completed update MUST be reported to the user on both sides. Supports INV-2.
+
+#### Scenario: Conversation in progress
+- **WHEN** 24 hours have passed but chat was exchanged one minute ago
+- **THEN** B waits until chat has been idle for 5 minutes
+
+### Requirement: SES-15 Chat waits for control messages
+A side SHALL send no chat while it waits for a control message to be confirmed. Chat entered meanwhile MUST be queued in memory, reported as queued, and sent in order afterwards. The queue SHALL hold at most 50 messages and further ones MUST be refused. Supports INV-1, INV-5.
+
+#### Scenario: Chat during an update
+- **WHEN** B's user sends chat after B proposed an update and before the commit arrives
+- **THEN** it is reported as queued and is sent in the new epoch
+
+#### Scenario: Queue full
+- **WHEN** 50 messages are queued and the user enters another
+- **THEN** that message is refused and reported, and the queued ones are kept
+
+### Requirement: SES-16 Reliable control messages
+An offer, Welcome, update proposal or commit SHALL be stored as exact bytes and resent unchanged until authenticated proof of receipt arrives: a valid Welcome, B's first message in the new session, A's commit, or B's first message in the new epoch, respectively. Only that proof, or the user running start, SHALL end the resending. Supports INV-3, INV-4.
+
+#### Scenario: Commit lost
+- **WHEN** A's commit is lost
+- **THEN** A resends the same bytes until it authenticates a message from B in the new epoch
+
+#### Scenario: Forged confirmation
+- **WHEN** a forged message claims that the commit arrived
+- **THEN** A rejects it and keeps resending
+
+### Requirement: SES-17 Acknowledgements
+After accepting a Welcome or commit, B SHALL send an encrypted acknowledgement as its first message in the new session or epoch, and store its exact bytes. If the control message it accepted last arrives again, B MUST send the same bytes again, at most once every 10 seconds, without any change of session state. Supports INV-3, INV-5.
+
+#### Scenario: Acknowledgement lost
+- **WHEN** B's acknowledgement is lost and A resends the commit
+- **THEN** B recognises the commit, stays in its epoch, and sends the stored acknowledgement again
+
+#### Scenario: Commit replayed thousands of times
+- **WHEN** the server replays an accepted commit for hours and drops every acknowledgement
+- **THEN** B's message counter does not move, and A still accepts B's next chat message
+
+### Requirement: SES-18 Stale update proposal
+A SHALL ignore an update proposal from an epoch other than its current one. When B accepts a commit that does not include its waiting proposal, B MUST discard that proposal and make a new one in the new epoch. B MUST NOT discard a waiting proposal for any other reason, except that its user runs start. Supports INV-2.
+
+#### Scenario: Commit and proposal cross
+- **WHEN** A commits on its own while B's proposal is on its way
+- **THEN** B accepts the commit, proposes again in the new epoch, and both sides end in the same epoch
+
+### Requirement: SES-19 Replay and reordering
+Each chat message SHALL be accepted at most once, including across restarts. Within an epoch, messages up to 64 behind the newest MUST still be accepted, and a jump of more than 1000 MUST be rejected and reported. Each side SHALL keep the keys of one past epoch. Supports INV-5.
+
+#### Scenario: Replayed chat
+- **WHEN** a chat message already shown is delivered again, before or after a restart
+- **THEN** it is rejected and not shown
+
+#### Scenario: Late chat from the previous epoch
+- **WHEN** chat sent before an update arrives after it
+- **THEN** it is accepted and shown once
+
+### Requirement: SES-20 Gaps are reported
+Every chat message SHALL carry an encrypted sequence number, counted per sender and session. When one or more numbers are skipped, the helper MUST report how many messages are missing. A missing message that arrives late MUST be shown and marked as late. Supports INV-5.
+
+#### Scenario: Message lost
+- **WHEN** message 7 arrives after message 5
+- **THEN** message 7 is shown and one missing message is reported
+
+#### Scenario: Last message lost
+- **WHEN** the newest message is lost and nothing follows it
+- **THEN** no gap is reported until a later message arrives
+
+### Requirement: SES-21 Persist before sending
+Every change of session state SHALL be saved atomically before any line that depends on it is sent. After a crash at any point, the helper MUST resume from a complete saved state and MUST NOT encrypt two different messages with the same key and nonce. Supports INV-3.
+
+#### Scenario: Crash after saving a commit
+- **WHEN** A crashes after saving a commit and before sending it
+- **THEN** after a restart A is in the new epoch and sends the saved commit
+
+#### Scenario: Crash after encrypting chat
+- **WHEN** a helper crashes after saving and before sending a chat message
+- **THEN** that message's keys are never used again, and the peer sees a gap once a later message arrives
+
+### Requirement: SES-22 Authenticate before changing state
+A received message SHALL change session state only after it has been fully authenticated and checked against these rules. A rejected message MUST leave the saved state and the keys needed for genuine messages unchanged. Supports INV-4.
+
+#### Scenario: Tampered message
+- **WHEN** a modified copy of a genuine message arrives before the genuine one
+- **THEN** the copy is rejected and the genuine message is still accepted
+
+### Requirement: SES-23 Lost state is never repaired silently
+A helper that has no session, or receives messages for a session it does not have, SHALL report it and tell the user to run start. It MUST NOT start a session by itself. Restoring an old copy of the state is unsupported, and the user documentation MUST say so. Supports INV-2.
+
+#### Scenario: One side lost its session
+- **WHEN** B lost its session state and A sends chat
+- **THEN** B reports a message for an unknown session, sends nothing, and A's session is unchanged
+
+#### Scenario: Recovery
+- **WHEN** both users run start after B lost its session state
+- **THEN** a new session is installed on both sides

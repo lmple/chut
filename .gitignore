@@ -1,0 +1,7 @@
+# TLC, pinned by SHA-256 in check.sh
+/tools/tla2tools.jar
+
+# TLC output, when it is run by hand
+states/
+*_TTrace_*.tla
+*_TTrace_*.bin

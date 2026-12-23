@@ -11,10 +11,20 @@ Known gap: messages are encrypted against a future quantum computer, but
 identities are not. Someone who can forge Ed25519 signatures could impersonate
 your peer.
 
+## Build
+
+Needs Rust 1.94 or newer and a C compiler, for the bundled SQLite.
+
+```sh
+cargo fetch --locked
+cargo build --locked --release
+```
+
 ## Checks
 
-Needs Java, [OpenSpec](https://github.com/Fission-AI/OpenSpec) and TLC, which
-goes in `tools/`:
+Needs Java, [OpenSpec](https://github.com/Fission-AI/OpenSpec), `cargo-audit`
+(Arch: `pacman -S cargo-audit`), the crates from `cargo fetch --locked`, and TLC,
+which goes in `tools/`:
 
 ```sh
 mkdir --parents tools
@@ -23,7 +33,8 @@ curl --fail --location --output tools/tla2tools.jar https://github.com/tlaplus/t
 
 | Command | What it does |
 |---|---|
-| `./check.sh` | Validates the specs and runs TLC on every configuration in `formal/`; takes 6 to 7 minutes on 16 cores |
+| `./check.sh` | Checks the Rust code, validates the specs and runs TLC on every configuration in `formal/`; offline; takes 6 to 7 minutes on 16 cores |
+| `cargo audit` | Checks the dependencies for known vulnerabilities; downloads the current advisories |
 | `./tests/check_test.sh` | Tests `check.sh` itself |
 
 The specification is in `openspec/specs/`, and the design behind it in

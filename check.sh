@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Validates the OpenSpec files and runs TLC on every configuration in formal/.
+# Checks the Rust code, validates the OpenSpec files and runs TLC on every
+# configuration in formal/. Never uses the network.
 #
 # The first line of a configuration names its module, relative to the
 # configuration, and the result that counts as success:
@@ -29,7 +30,7 @@ fail() {
 
 require_tools() {
   local tool actual
-  for tool in java openspec; do
+  for tool in cargo java openspec; do
     command -v "$tool" >/dev/null || die "$tool is not installed"
   done
   if [[ ! -f "$jar" ]]; then
@@ -40,12 +41,15 @@ require_tools() {
   [[ "$actual" == "$jar_sha256" ]] || die "$jar has the wrong SHA-256: $actual"
 }
 
-check_openspec() {
-  local log="$work/openspec.log"
-  if openspec validate --all --strict --no-interactive >"$log" 2>&1; then
-    printf 'ok    openspec validate --all --strict\n'
+# check_command NAME COMMAND...: the command must succeed.
+check_command() {
+  local name="$1" log="$work/command.log" status=0
+  shift
+  "$@" >"$log" 2>&1 || status=$?
+  if [[ "$status" -eq 0 ]]; then
+    printf 'ok    %s\n' "$name"
   else
-    fail "openspec" "validation failed"
+    fail "$name" "exited with $status"
     cat "$log"
   fi
 }
@@ -97,7 +101,11 @@ check_config() {
 }
 
 require_tools
-check_openspec
+check_command "cargo fmt" cargo fmt --check
+check_command "cargo clippy" \
+  cargo clippy --locked --offline --all-targets -- --deny warnings
+check_command "cargo test" cargo test --locked --offline
+check_command "openspec" openspec validate --all --strict --no-interactive
 mapfile -t configs < <(find formal -name '*.cfg' | sort)
 [[ "${#configs[@]}" -gt 0 ]] || die "no TLC configuration in formal/"
 for config in "${configs[@]}"; do

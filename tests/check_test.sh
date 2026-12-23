@@ -7,14 +7,20 @@ work="$(mktemp --directory)"
 trap 'rm --recursive --force "$work"' EXIT
 failures=0
 
-# A fresh project that check.sh should accept, with only the probe model.
+# A fresh project that check.sh should accept, with only the probe model and a
+# crate without dependencies, so that these tests stay fast.
 new_project() {
   local dir="$work/$1"
-  mkdir --parents "$dir/formal" "$dir/tools"
+  mkdir --parents "$dir/formal" "$dir/tools" "$dir/src"
   cp "$root/check.sh" "$dir/"
   cp --recursive "$root/openspec" "$dir/"
   cp --recursive "$root/formal/probe" "$dir/formal/"
   cp "$root/tools/tla2tools.jar" "$dir/tools/"
+  printf '[package]\nname = "fixture"\nversion = "0.0.0"\nedition = "2024"\n' \
+    >"$dir/Cargo.toml"
+  printf 'version = 4\n\n[[package]]\nname = "fixture"\nversion = "0.0.0"\n' \
+    >"$dir/Cargo.lock"
+  printf '//! A crate that passes every check.\n' >"$dir/src/lib.rs"
   printf '%s\n' "$dir"
 }
 
@@ -46,6 +52,18 @@ dir="$(new_project bad-spec)"
 mkdir --parents "$dir/openspec/changes/empty"
 printf '# Proposal\n' >"$dir/openspec/changes/empty/proposal.md"
 expect "an invalid OpenSpec change fails" 1 "FAIL  openspec" "$dir"
+
+dir="$(new_project unformatted)"
+printf 'pub fn  f() {}\n' >>"$dir/src/lib.rs"
+expect "unformatted code fails" 1 "FAIL  cargo fmt" "$dir"
+
+dir="$(new_project lint)"
+printf 'pub fn f(x: bool) -> bool {\n    x == true\n}\n' >>"$dir/src/lib.rs"
+expect "a clippy warning fails" 1 "FAIL  cargo clippy" "$dir"
+
+dir="$(new_project failing-test)"
+printf '#[test]\nfn fails() {\n    assert_eq!(1, 2);\n}\n' >>"$dir/src/lib.rs"
+expect "a failing Rust test fails" 1 "FAIL  cargo test" "$dir"
 
 dir="$(new_project violated)"
 sed --in-place 's/violates Small/pass/' "$dir/formal/probe/invariant.cfg"

@@ -5,7 +5,8 @@ A TLA+ model of the session state machine in
 as ideal, so it says nothing about the secrecy of MLS. What it leaves out, and why
 it is built this way, is in D9 to D11 of
 `openspec/changes/archive/2026-12-23-session-protocol/design.md`. Expiry and the repeated
-start command are in D9 and D11 of `openspec/changes/session-start/design.md`.
+start command are in D9 and D11 of
+`openspec/changes/archive/2026-12-23-session-start/design.md`.
 
 | File | Content |
 |---|---|

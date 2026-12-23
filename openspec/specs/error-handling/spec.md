@@ -15,7 +15,7 @@ On any error while handling a command or a received message, the helper SHALL se
 - **THEN** no line is sent, the message is reported as refused, and an `error` is emitted
 
 ### Requirement: ERR-2 Error codes
-Every error SHALL have one code from this list. Fatal: `version_mismatch`, `no_identity`, `state_locked`, `state_exposed`, `state_damaged`, `save_failed`, `internal`. Not fatal: `bad_command`, `refused`, `bad_frame`, `rejected_message`, `unknown_session`, `unpinned_identity`, `unsupported_version`, `unsupported_suite`, `psk_mismatch`, `unconfirmed`, `unclean_stop`, `session_lost`. `bad_command` is fatal only before `hello`. Supports INV-1.
+Every error SHALL have one code from this list. Fatal: `version_mismatch`, `no_identity`, `state_locked`, `state_exposed`, `state_damaged`, `save_failed`, `internal`. Not fatal: `bad_command`, `refused`, `bad_frame`, `rejected_message`, `unknown_session`, `unpinned_identity`, `unsupported_version`, `unsupported_suite`, `psk_mismatch`, `unconfirmed`, `expired`, `unclean_stop`, `session_lost`. `bad_command` is fatal only before `hello`. Supports INV-1.
 
 #### Scenario: Error names its cause
 - **WHEN** a Welcome is refused because it lacks the configured PSK
@@ -52,6 +52,10 @@ The helper SHALL refuse to run if its state is damaged or if its files are acces
 #### Scenario: Damaged state file
 - **WHEN** the saved state cannot be read completely
 - **THEN** the helper reports `state_damaged`, exits, and leaves the file as it is
+
+#### Scenario: One value changed
+- **WHEN** a single digit in the saved session has changed since it was saved
+- **THEN** the helper reports `state_damaged` at the next start and exits, although the file can still be read
 
 ### Requirement: ERR-7 No secrets in reports
 Errors, logs and crash output SHALL NOT contain keys, session state, PSKs, chat text or raw received payloads. State files MUST be created with mode 0600 in a directory with mode 0700. Supports INV-6.

@@ -49,7 +49,7 @@ Sessions SHALL use only MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519 (0x0011)
 - **THEN** the helper refuses it, reports the suite, and does not fall back
 
 ### Requirement: SES-5 Consent from both users
-A session, first or replacement, SHALL be created only after both users have run the start command. On each side, one start command SHALL allow at most one session to be installed there, and stays open until that happens. Receiving a message MUST NOT count as consent. Supports INV-2.
+A session, first or replacement, SHALL be created only after both users have run the start command. On each side, one start command SHALL allow at most one session to be installed there, and stays open until that happens or its offer or Welcome expires (SES-26). Receiving a message MUST NOT count as consent. Supports INV-2.
 
 #### Scenario: Only B's user has started
 - **WHEN** a valid offer from B arrives and A's user has not run start
@@ -68,14 +68,14 @@ A session, first or replacement, SHALL be created only after both users have run
 - **THEN** A answers the newer offer without another command, and installs one session for its one start command
 
 ### Requirement: SES-6 Offer
-When B's user runs start, B SHALL send an offer: an MLS KeyPackage signed by its identity key and carrying a signed creation time later than that of any earlier offer it remembers. Running start again while an offer is waiting MUST resend the same offer. Supports INV-2, INV-3.
+When B's user runs start, B SHALL send an offer: an MLS KeyPackage signed by its identity key and carrying a signed creation time later than that of any earlier offer it remembers. Running start again while an offer is waiting MUST resend the same offer, except as SES-27 says. Supports INV-2, INV-3.
 
 #### Scenario: Start repeated
-- **WHEN** B's user runs start twice before a Welcome arrives
+- **WHEN** B's user runs start twice within 10 minutes and before a Welcome arrives
 - **THEN** B sends the same offer again and creates no second one
 
 ### Requirement: SES-7 Newest offer wins
-While A has an open start command, it SHALL answer an offer that is newer, by its creation time, than every offer it has answered before, and MUST ignore any other. A newer offer MUST replace an unconfirmed Welcome. Supports INV-2, INV-5.
+While A has an open start command, it SHALL answer an offer that is newer, by its creation time, than every offer it has answered before, and MUST ignore any other, except as SES-27 says or if its answer to that same offer expired. A newer offer MUST replace an unconfirmed Welcome. Supports INV-2, INV-5.
 
 #### Scenario: Old offer replayed first
 - **WHEN** an old offer is replayed to A before B's current offer arrives
@@ -89,6 +89,14 @@ While A has an open start command, it SHALL answer an offer that is newer, by it
 - **WHEN** an offer is not newer than the newest one A has answered and is not identical to it
 - **THEN** A ignores it and reports that B's offer is older than one already answered
 
+#### Scenario: Answer expired
+- **WHEN** A's Welcome expired, A's user runs start again, and B still sends the offer that A had answered
+- **THEN** A answers it with a new Welcome
+
+#### Scenario: Offer arrives before the user agrees
+- **WHEN** a valid offer arrived and A's user runs start afterwards
+- **THEN** A answers that offer at once, without waiting for B to send it again
+
 ### Requirement: SES-8 Welcome checks
 B SHALL accept a Welcome only if it answers B's waiting offer, is signed by the pinned key, uses the fixed suite, and describes a group of exactly the two pinned identities. Any other Welcome MUST be rejected without changing state. Supports INV-2, INV-4.
 
@@ -101,7 +109,7 @@ B SHALL accept a Welcome only if it answers B's waiting offer, is signed by the 
 - **THEN** B rejects it, reports it, and keeps its waiting offer
 
 ### Requirement: SES-9 Optional pre-shared key
-If a PSK is configured, the session SHALL include it through MLS's external PSK mechanism, and B MUST refuse a Welcome that omits it. If none is configured, B MUST refuse a Welcome that names one. The PSK MUST be at least 32 bytes and its public ID MUST NOT be derived from it. Supports INV-2.
+If a PSK is configured, the session SHALL include it through MLS's external PSK mechanism, and B MUST refuse a Welcome that omits it. If none is configured, B MUST refuse a Welcome that names one. The PSK is the file `psk` in the state directory and MUST be exactly 64 lowercase hexadecimal digits, with an optional newline. Its public ID MUST NOT be derived from it. Supports INV-2.
 
 #### Scenario: PSK on B only
 - **WHEN** B has a PSK and receives a Welcome that names none
@@ -114,6 +122,14 @@ If a PSK is configured, the session SHALL include it through MLS's external PSK 
 #### Scenario: Different PSKs
 - **WHEN** both sides have a PSK but the values differ
 - **THEN** B refuses the Welcome, reports a possible PSK mismatch, and no session is installed
+
+#### Scenario: Passphrase instead of a key
+- **WHEN** the file `psk` contains anything but 64 lowercase hexadecimal digits and the user runs start
+- **THEN** the helper refuses, sends nothing, and reports what the file must contain
+
+#### Scenario: PSK changed during a session
+- **WHEN** the file `psk` is changed or removed while a session is active
+- **THEN** the session goes on, and the change takes effect when a session is started again
 
 ### Requirement: SES-10 Switching sessions
 A SHALL keep its old session until it authenticates a message from B in the new one, and only then install the new session and delete the old. B SHALL install the new session and delete the old when it accepts the Welcome. Supports INV-2, INV-4.
@@ -174,7 +190,7 @@ A side SHALL send no chat while it waits for a control message to be confirmed. 
 - **THEN** that message is refused and reported, and the queued ones are kept
 
 ### Requirement: SES-16 Reliable control messages
-An offer, Welcome, update proposal or commit SHALL be stored as exact bytes and resent unchanged until authenticated proof of receipt arrives: a valid Welcome, B's first message in the new session, A's commit, or B's first message in the new epoch, respectively. Only that proof, or the user running start, SHALL end the resending. Supports INV-3, INV-4.
+An offer, Welcome, update proposal or commit SHALL be stored as exact bytes and resent unchanged until authenticated proof of receipt arrives: a valid Welcome, B's first message in the new session, A's commit, or B's first message in the new epoch, respectively. Only that proof, the user running start, or expiry (SES-26) SHALL end the resending. Supports INV-3, INV-4.
 
 #### Scenario: Commit lost
 - **WHEN** A's commit is lost
@@ -196,7 +212,7 @@ After accepting a Welcome or commit, B SHALL send an encrypted acknowledgement a
 - **THEN** B's message counter does not move, and A still accepts B's next chat message
 
 ### Requirement: SES-18 Stale update proposal
-A SHALL ignore an update proposal from an epoch other than its current one. When B accepts a commit that does not include its waiting proposal, B MUST discard that proposal and make a new one in the new epoch. B MUST NOT discard a waiting proposal for any other reason, except that its user runs start. Supports INV-2.
+A SHALL ignore an update proposal from an epoch other than its current one. When B accepts a commit that does not include its waiting proposal, B MUST discard that proposal and make a new one in the new epoch. B MUST NOT discard a waiting proposal for any other reason, except that a new session replaces the old one. While a start is open the proposal is kept but not sent (SES-26). Supports INV-2.
 
 #### Scenario: Commit and proposal cross
 - **WHEN** A commits on its own while B's proposal is on its way
@@ -282,3 +298,49 @@ A fingerprint SHALL be shown and accepted only as exactly 64 lowercase hexadecim
 #### Scenario: Shortened fingerprint
 - **WHEN** the script sends `pin` with the first 16 digits of a fingerprint
 - **THEN** the helper reports `bad_command` and the pin is unchanged
+
+### Requirement: SES-26 Dates of offers and Welcomes
+An offer or Welcome SHALL carry a signed creation time and be valid for 12 weeks from then. The receiver MUST refuse one that is expired or dated more than 1 hour ahead of its own clock, change nothing, and tell the user. A side whose own waiting offer or Welcome expires MUST delete it and its keys, close the start command, report that both users must run start again, and continue any old session, with an update or commit that waited there. Supports INV-2, INV-3, INV-5.
+
+#### Scenario: Clock wrong by two hours
+- **WHEN** an offer is dated 2 hours ahead of A's clock
+- **THEN** A refuses it, keeps its state, and reports that one of the clocks is wrong and by how much they differ
+
+#### Scenario: Small difference
+- **WHEN** an offer or Welcome is dated 59 minutes ahead of the receiver's clock
+- **THEN** it is accepted
+
+#### Scenario: Offer never answered
+- **WHEN** 12 weeks have passed since B made its waiting offer
+- **THEN** B stops sending it, deletes its private keys, keeps any old session, and reports `expired`
+
+#### Scenario: Update waiting when start was run
+- **WHEN** B's update had not been answered when B's user ran start, and B's offer then expires
+- **THEN** B sends that same update again in the old session and makes no second one for the same epoch
+
+#### Scenario: Old offer replayed after months
+- **WHEN** the server delivers an offer that was made 13 weeks ago
+- **THEN** A refuses it and does not announce it to the user
+
+### Requirement: SES-27 Repeating start
+Running start while an offer or Welcome is waiting SHALL resend it, except in these cases. If it is dated more than 1 hour ahead of the sender's own clock, or is an offer more than 10 minutes old, or a Welcome and A's PSK has changed since, then B MUST make a new offer dated by its present clock, and A MUST answer the same offer again with a new Welcome that replaces the old one. The start command still allows only one session. Supports INV-2.
+
+#### Scenario: PSK corrected on A
+- **WHEN** B refused A's Welcome because A had no PSK, and A's user adds the file and runs start again
+- **THEN** A answers the same offer with a new Welcome that uses the PSK, and B accepts it
+
+#### Scenario: PSK corrected on B
+- **WHEN** B refused A's Welcome because B had no PSK, and B's user adds the file
+- **THEN** B accepts the same Welcome when it arrives again
+
+#### Scenario: Clock corrected on B
+- **WHEN** B made its offer while its clock was a year ahead, and B's user corrects the clock and runs start again
+- **THEN** B replaces the offer by one with the correct date, and A accepts it
+
+#### Scenario: B's offer is older than one already answered
+- **WHEN** B lost its session state, its clock went back 5 minutes, A refuses B's new offer as older than one already answered, and B's user runs start again more than 10 minutes later
+- **THEN** B replaces the offer by one with its present date, and A answers it
+
+#### Scenario: Start repeated without a reason
+- **WHEN** A's user runs start again while an unchanged Welcome is waiting
+- **THEN** A sends the same Welcome again and creates no second one

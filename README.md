@@ -98,6 +98,7 @@ curl --fail --location --output tools/tla2tools.jar https://github.com/tlaplus/t
 
 The specification is in `openspec/specs/`. The designs behind it are in
 `openspec/changes/archive/`: `2026-12-23-session-protocol/design.md` for the protocol,
-`2026-12-23-helper-foundation/design.md` for the helper and
-`2026-12-23-wire-format/design.md` for how messages travel in IRC lines. What the model
+`2026-12-23-helper-foundation/design.md` for the helper,
+`2026-12-23-wire-format/design.md` for how messages travel in IRC lines and
+`2026-12-23-session-start/design.md` for how a session starts. What the model
 checks, its bounds and what remains unproven are in `formal/README.md`.

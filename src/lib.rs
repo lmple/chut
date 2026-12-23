@@ -8,6 +8,7 @@ pub mod frame;
 pub mod helper;
 pub mod identity;
 pub mod init;
+pub mod outbox;
 pub mod panics;
 pub mod pin;
 pub mod protocol;

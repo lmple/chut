@@ -18,10 +18,10 @@ removed once to see that a test fails.
 
 ## 3. Sending
 
-- [ ] 3.1 Pace lines and keep messages in order (WIRE-8); verify the 20-line scenario to the second, and with random queues that no window of time holds more lines than allowed and no two messages mix
-- [ ] 3.2 Restart interrupted messages (D5); verify a disconnect after 5 of 12 lines, a changed line length, and a message that no longer fits
-- [ ] 3.3 Resend the control message (WIRE-9); verify the time of every attempt, the reconnect, the single report after 5 attempts, and that a confirmation stops it in the middle of a message
-- [ ] 3.4 Connect two sides through a random channel that loses, reorders, repeats and forges lines; verify that every control message arrives in the end, that it does not without resending, and the slowest pace of D6
+- [x] 3.1 Pace lines and keep messages in order (WIRE-8); verify the 20-line scenario to the second, and with random queues that no window of time holds more lines than allowed and no two messages mix
+- [x] 3.2 Restart interrupted messages (D5); verify a disconnect after 5 of 12 lines, a changed line length, and a message that no longer fits
+- [x] 3.3 Resend the control message (WIRE-9); verify the time of every attempt, the reconnect, the single report after 5 attempts, and that a confirmation stops it in the middle of a message
+- [x] 3.4 Connect two sides through a random channel that loses, reorders, repeats and forges lines; verify that every control message arrives in the end, that it does not without resending, and the slowest pace of D6
 
 ## 4. Helper
 

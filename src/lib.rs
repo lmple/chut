@@ -4,8 +4,10 @@
 mod crash;
 pub mod error;
 pub mod files;
+pub mod helper;
 pub mod identity;
 pub mod init;
 pub mod pin;
+pub mod protocol;
 pub mod state_dir;
 pub mod store;

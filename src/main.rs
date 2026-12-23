@@ -1,14 +1,16 @@
 //! The command line of chut.
 
 use chut::error::{Code, Failure};
-use chut::{init, state_dir};
+use chut::{helper, init, state_dir};
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{self, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: chut init [--state-dir DIR]";
+const USAGE: &str = "\
+usage: chut init [--state-dir DIR]
+       chut helper [--state-dir DIR]";
 
 fn main() -> ExitCode {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
@@ -21,6 +23,8 @@ fn main() -> ExitCode {
     };
     let result = match command.to_str() {
         Some("init") => run_init(given),
+        Some("helper") => state_path(given)
+            .and_then(|path| helper::run(&path, io::stdin().lock(), io::stdout().lock())),
         _ => return wrong_usage(),
     };
     match result {

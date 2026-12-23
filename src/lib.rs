@@ -7,6 +7,7 @@ pub mod files;
 pub mod helper;
 pub mod identity;
 pub mod init;
+pub mod panics;
 pub mod pin;
 pub mod protocol;
 pub mod state_dir;

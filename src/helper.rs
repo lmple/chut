@@ -2,11 +2,13 @@
 
 use crate::error::{Code, Failure};
 use crate::identity::{self, Fingerprint, Identity};
+use crate::panics;
 use crate::pin::{self, Role};
 use crate::protocol::{self, ChatStatus, Command, Event, Lines, SessionState};
 use crate::state_dir::StateDir;
 use crate::store::{Store, StoreError};
 use std::io::{self, BufRead, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
 /// What the answers to commands depend on.
@@ -221,7 +223,13 @@ fn talk(path: &Path, input: impl BufRead, output: &mut impl Write) -> Result<(),
 /// Runs the helper until `shutdown` or the end of the input. A failure has already
 /// been reported to the script, if it can be reached.
 pub fn run(path: &Path, input: impl BufRead, mut output: impl Write) -> Result<(), Failure> {
-    match talk(path, input, &mut output) {
+    // No state in memory is used after a panic: the helper only reports it and exits.
+    let result = panic::catch_unwind(AssertUnwindSafe(|| talk(path, input, &mut output)))
+        .unwrap_or_else(|_| {
+            let message = format!("internal error at {}", panics::location());
+            Err(Failure::new(Code::Internal, message).into())
+        });
+    match result {
         Ok(()) => Ok(()),
         Err(Ended::Disconnected(error)) => {
             let message = format!("the script cannot be reached: {error}");
@@ -243,7 +251,7 @@ pub fn run(path: &Path, input: impl BufRead, mut output: impl Write) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crash::testing::{child_dir, child_finishes};
+    use crate::crash::testing::{child_dir, child_finishes, child_output};
     use crate::init::init;
 
     const LOWEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -270,6 +278,43 @@ mod tests {
         let input = "{\"type\":\"hello\",\"v\":1}\n".as_bytes();
         let failure = run(&path, input, &mut output).unwrap_err();
         assert_eq!(failure.code, Code::StateDamaged);
+    }
+
+    /// Input that panics with a text that must not be shown.
+    struct Panics;
+
+    impl io::Read for Panics {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("secretword")
+        }
+    }
+
+    #[test]
+    fn child_panics() {
+        if let Some(dir) = child_dir() {
+            panics::hide_text();
+            let hello = "{\"type\":\"hello\",\"v\":1}\n".as_bytes();
+            let input = io::BufReader::new(io::Read::chain(hello, Panics));
+            let mut output = Vec::new();
+            let failure = run(&dir, input, &mut output).unwrap_err();
+            io::stderr().write_all(&output).unwrap();
+            assert_eq!(failure.code, Code::Internal);
+        }
+    }
+
+    #[test]
+    fn a_panic_is_reported_without_its_text() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state");
+        init(&path).unwrap();
+        let child = child_output("helper::tests::child_panics", &path, usize::MAX);
+        let text = String::from_utf8([child.stdout, child.stderr].concat()).unwrap();
+        assert!(child.status.success(), "{text}");
+        let event = "{\"type\":\"error\",\"code\":\"internal\",\"message\":\"internal error at src";
+        assert!(text.contains(event), "{text}");
+        assert!(text.contains("\"fatal\":true"), "{text}");
+        assert!(!text.contains("secretword"), "{text}");
+        assert!(events(&path, "").contains("unclean_stop"));
     }
 
     #[test]

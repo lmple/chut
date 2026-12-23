@@ -1,7 +1,7 @@
 //! The command line of chut.
 
 use chut::error::{Code, Failure};
-use chut::{helper, init, state_dir};
+use chut::{helper, init, panics, state_dir};
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -13,6 +13,7 @@ usage: chut init [--state-dir DIR]
        chut helper [--state-dir DIR]";
 
 fn main() -> ExitCode {
+    panics::hide_text();
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
     let (command, given) = match arguments.as_slice() {
         [command] => (command, None),

@@ -12,9 +12,9 @@ removed once to see that a test fails.
 
 ## 2. Reassembly
 
-- [ ] 2.1 Rebuild messages (WIRE-3, WIRE-5); verify every scenario, and with random order, copies and losses that the result is the exact message or none
-- [ ] 2.2 Handle contradictions as in D4; verify that after random forged frames two undisturbed passes always complete the message
-- [ ] 2.3 Enforce the limits of WIRE-6; verify the eviction order, the expiry just before and after 30 minutes, and that thousands of random ids never hold more than 4 partial messages
+- [x] 2.1 Rebuild messages (WIRE-3, WIRE-5); verify every scenario, and with random order, copies and losses that the result is the exact message or none
+- [x] 2.2 Handle contradictions as in D4; verify that after random forged frames two undisturbed passes always complete the message
+- [x] 2.3 Enforce the limits of WIRE-6; verify the eviction order, the expiry just before and after 30 minutes, and that thousands of random ids never hold more than 4 partial messages
 
 ## 3. Sending
 

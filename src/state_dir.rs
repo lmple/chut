@@ -97,7 +97,8 @@ fn check_modes(path: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-fn check_mode(path: &Path, wanted: &str) -> Result<(), Failure> {
+/// Refuses a file or directory that other users can access.
+pub(crate) fn check_mode(path: &Path, wanted: &str) -> Result<(), Failure> {
     let path_text = path.display();
     let mode = fs::metadata(path)
         .map_err(|error| {

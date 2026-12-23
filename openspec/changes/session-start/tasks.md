@@ -18,11 +18,11 @@ removed once to see that a test fails.
 
 ## 3. MLS
 
-- [ ] 3.1 Make and check offers (D5; SES-4, SES-6, SES-26); verify each check with an offer that fails only that one
-- [ ] 3.2 Answer offers and join (SES-8, SES-9); verify every scenario and the Welcomes of a hostile A, and that the PSK is in no table afterwards
-- [ ] 3.3 Read the file `psk`; verify the exact form, a missing file, and that no error shows its content
-- [ ] 3.4 Encrypt and read acknowledgements (D6); verify an unknown kind, a repeated message, and a message of another group
-- [ ] 3.5 Read random and slightly changed messages; verify that nothing panics, nothing is accepted, and the database stays the same
+- [x] 3.1 Make and check offers (D5; SES-4, SES-6, SES-26); verify each check with an offer that fails only that one
+- [x] 3.2 Answer offers and join (SES-8, SES-9); verify every scenario and the Welcomes of a hostile A, and that the PSK is in no table afterwards
+- [x] 3.3 Read the file `psk`; verify the exact form, a missing file, and that no error shows its content
+- [x] 3.4 Encrypt and read acknowledgements (D6); verify an unknown kind, a repeated message, and a message of another group
+- [x] 3.5 Read random and slightly changed messages; verify that nothing panics, nothing is accepted, and the database stays the same
 
 ## 4. Rules
 

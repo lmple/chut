@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::fmt;
 
 /// The error codes of the specification (ERR-2) that are used so far.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Code {
     /// The script speaks another version of the protocol.
@@ -35,12 +35,22 @@ pub enum Code {
     UnsupportedVersion,
     /// A message belongs to no session.
     UnknownSession,
+    /// A message was refused.
+    RejectedMessage,
+    /// A message is signed by a key that is not pinned.
+    UnpinnedIdentity,
+    /// A message is for another ciphersuite.
+    UnsupportedSuite,
+    /// The two sides do not have the same pre-shared key.
+    PskMismatch,
     /// The peer has not confirmed a control message for a while.
     Unconfirmed,
+    /// A start command was not answered in time.
+    Expired,
 }
 
 /// An error with its code and a message for the user, which never holds secrets.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     /// The code from the specification.
     pub code: Code,

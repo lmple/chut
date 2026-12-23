@@ -4,9 +4,10 @@
 //! killed at every changed row in turn. What it leaves must be the complete old
 //! state, or a new state that the other side can really continue with.
 
-use super::{FILE, Json, Store, StoreError, configure, connect};
+use super::{FILE, Store, StoreError, configure, connect};
 use crate::crash;
 use crate::crash::testing::{child_dir, child_finishes};
+use crate::mls::Provider;
 use ed25519_dalek::SigningKey;
 use openmls::prelude::tls_codec::{DeserializeBytes, Serialize as _};
 use openmls::prelude::{
@@ -15,8 +16,6 @@ use openmls::prelude::{
     MlsMessageOut, OpenMlsProvider, ProcessedMessageContent, SignatureScheme, StagedWelcome,
 };
 use openmls_basic_credential::SignatureKeyPair;
-use openmls_libcrux_crypto::CryptoProvider;
-use openmls_sqlite_storage::SqliteStorageProvider;
 use rusqlite::Connection;
 use rusqlite::types::Value;
 use std::error::Error;
@@ -28,38 +27,6 @@ const SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES256GCM_SHA384_
 const FILES: [&str; 4] = ["a/session.db", "a/seed", "b/session.db", "b/seed"];
 
 type Failure = Box<dyn Error>;
-
-struct Provider<'a> {
-    crypto: CryptoProvider,
-    storage: SqliteStorageProvider<Json, &'a Connection>,
-}
-
-impl<'a> Provider<'a> {
-    fn new(connection: &'a Connection) -> Result<Self, Failure> {
-        Ok(Self {
-            crypto: CryptoProvider::new()?,
-            storage: SqliteStorageProvider::new(connection),
-        })
-    }
-}
-
-impl<'a> OpenMlsProvider for Provider<'a> {
-    type CryptoProvider = CryptoProvider;
-    type RandProvider = CryptoProvider;
-    type StorageProvider = SqliteStorageProvider<Json, &'a Connection>;
-
-    fn storage(&self) -> &Self::StorageProvider {
-        &self.storage
-    }
-
-    fn crypto(&self) -> &Self::CryptoProvider {
-        &self.crypto
-    }
-
-    fn rand(&self) -> &Self::RandProvider {
-        &self.crypto
-    }
-}
 
 fn group_id() -> GroupId {
     GroupId::from_slice(b"kill test")

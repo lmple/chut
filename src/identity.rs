@@ -1,7 +1,7 @@
 //! The user's long-term identity key and its fingerprint.
 
 use crate::error::{Code, Failure};
-use crate::files;
+use crate::{files, hex};
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,6 +22,18 @@ const LENGTH: usize = HEADER.len() + 32 + 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
 pub struct Fingerprint([u8; 32]);
+
+impl Fingerprint {
+    /// The fingerprint of a public key.
+    pub fn of(public: &[u8]) -> Self {
+        Self(Sha256::digest(public).into())
+    }
+
+    /// The bytes that the shown digits stand for.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
 
 impl From<Fingerprint> for String {
     fn from(fingerprint: Fingerprint) -> Self {
@@ -62,20 +74,10 @@ impl FromStr for Fingerprint {
 
     /// Accepts only the form in which fingerprints are shown (SES-25).
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let digit = |byte: u8| match byte {
-            b'0'..=b'9' => Ok(byte - b'0'),
-            b'a'..=b'f' => Ok(byte - b'a' + 10),
-            _ => Err(InvalidFingerprint),
-        };
-        let bytes = text
-            .as_bytes()
-            .chunks(2)
-            .map(|pair| match pair {
-                [high, low] => Ok(digit(*high)? << 4 | digit(*low)?),
-                _ => Err(InvalidFingerprint),
-            })
-            .collect::<Result<Vec<u8>, _>>()?;
-        bytes.try_into().map(Self).map_err(|_| InvalidFingerprint)
+        let mut bytes = [0; 32];
+        hex::decode(text.as_bytes(), &mut bytes)
+            .then_some(Self(bytes))
+            .ok_or(InvalidFingerprint)
     }
 }
 
@@ -97,7 +99,12 @@ impl Identity {
 
     /// The fingerprint that the peer pins.
     pub fn fingerprint(&self) -> Fingerprint {
-        Fingerprint(Sha256::digest(self.key.verifying_key().as_bytes()).into())
+        Fingerprint::of(self.key.verifying_key().as_bytes())
+    }
+
+    /// The key itself, only for the module that signs with it.
+    pub(crate) fn key(&self) -> &SigningKey {
+        &self.key
     }
 
     /// Saves the key. The caller has checked that there is none yet.

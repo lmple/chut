@@ -4,7 +4,8 @@ A TLA+ model of the session state machine in
 `openspec/specs/session-lifecycle/`. It models our state machine and treats MLS
 as ideal, so it says nothing about the secrecy of MLS. What it leaves out, and why
 it is built this way, is in D9 to D11 of
-`openspec/changes/archive/2026-12-23-session-protocol/design.md`.
+`openspec/changes/archive/2026-12-23-session-protocol/design.md`. Expiry and the repeated
+start command are in D9 and D11 of `openspec/changes/session-start/design.md`.
 
 | File | Content |
 |---|---|
@@ -21,34 +22,43 @@ it is built this way, is in D9 to D11 of
 
 TLC v1.8.0, 16 workers on an Intel Core Ultra 7 265H, 2026-12-23. TLC explored
 every state within the bounds and found no violation. Starts are per user; the
-other bounds are totals for both sides. Depth and time vary a
+other bounds are totals for both sides. "Repairs" are offers and Welcomes that expire
+or are replaced by a repeated start. Depth and time vary a
 little between runs, because several workers search at once.
 
 Safety, all with `MaxForged` 2, and `MaxQueue` 1:
 
-| Configuration | Starts | Chats | Updates | Crashes | State losses | Distinct states | Depth | Time |
-|---|---|---|---|---|---|---|---|---|
-| `Session.cfg` | 2 | 2 | 2 | 0 | 0 | 4,747,129 | 42 | 80 s |
-| `SessionStarts.cfg` | 3 | 1 | 1 | 0 | 0 | 187,013 | 40 | 5 s |
-| `SessionCrash.cfg` | 1 | 2 | 2 | 2 | 0 | 1,271,701 | 35 | 30 s |
-| `SessionLoss.cfg` | 2 | 1 | 2 | 1 | 1 | 8,046,402 | 43 | 125 s |
-| `SessionLosses.cfg` | 3 | 0 | 1 | 0 | 2 | 3,282,887 | 48 | 55 s |
+| Configuration | Starts | Chats | Updates | Crashes | State losses | Repairs | Distinct states | Depth | Time |
+|---|---|---|---|---|---|---|---|---|---|
+| `Session.cfg` | 2 | 2 | 2 | 0 | 0 | 0 | 4,769,161 | 43 | 107 s |
+| `SessionStarts.cfg` | 3 | 1 | 1 | 0 | 0 | 0 | 189,825 | 40 | 5 s |
+| `SessionCrash.cfg` | 1 | 2 | 2 | 2 | 0 | 0 | 1,271,701 | 35 | 23 s |
+| `SessionLoss.cfg` | 2 | 1 | 2 | 1 | 1 | 0 | 8,062,482 | 43 | 185 s |
+| `SessionLosses.cfg` | 3 | 0 | 1 | 0 | 2 | 0 | 3,336,778 | 48 | 46 s |
+| `SessionExpiry.cfg` | 2 | 0 | 2 | 0 | 0 | 2 | 2,582,787 | 43 | 56 s |
+| `SessionExpiryFaults.cfg` | 2 | 0 | 1 | 1 | 1 | 1 | 687,962 | 38 | 13 s |
+| by hand | 2 | 1 | 1 | 1 | 1 | 1 | 9,132,644 | 41 | 176 s |
+
+The last run is `SessionExpiryFaults.cfg` with `MaxChats` 1.
 
 Properties: `TypeOK`, `NoPlaintextOnWire` (INV-1), `ConsentBeforeInstall` and
 `PinnedPeerOnly` (INV-2), `PersistBeforeSend` and `NoKeyReuse` (INV-3),
 `AuthBeforeChange` (INV-4), `AtMostOnce` and `BoundedBuffers` (INV-5),
-`OnlyACommits`, `SameEpochSameState`, `EpochLead`.
+`OnlyACommits`, `SameEpochSameState`, `EpochLead`, `ControlMatchesState`.
 
 Liveness (`Convergence`), without chat or invented messages; the attacker still
 replays everything:
 
-| Configuration | Starts | Unneeded starts | Updates | Crashes | State losses | Distinct states | Depth | Time |
-|---|---|---|---|---|---|---|---|---|
-| `LiveUpdate.cfg` | 2 | 0 | 2 | 2 | 0 | 61,222 | 29 | 9 s |
-| `LiveLoss.cfg` | 4 | 0 | 1 | 1 | 1 | 112,960 | 32 | 14 s |
-| `LiveLosses.cfg` | 5 | 0 | 0 | 0 | 2 | 185,952 | 37 | 21 s |
-| `LiveRestart.cfg` | 4 | 1 | 0 | 0 | 1 | 68,386 | 34 | 8 s |
-| by hand | 4 | 1 | 1 | 1 | 1 | 3,461,620 | 43 | 545 s |
+| Configuration | Starts | Unneeded starts | Updates | Crashes | State losses | Repairs | Distinct states | Depth | Time |
+|---|---|---|---|---|---|---|---|---|---|
+| `LiveUpdate.cfg` | 2 | 0 | 2 | 2 | 0 | 0 | 61,222 | 29 | 8 s |
+| `LiveLoss.cfg` | 4 | 0 | 1 | 1 | 1 | 0 | 112,960 | 32 | 11 s |
+| `LiveLosses.cfg` | 5 | 0 | 0 | 0 | 2 | 0 | 185,952 | 37 | 17 s |
+| `LiveRestart.cfg` | 4 | 1 | 0 | 0 | 1 | 0 | 68,386 | 34 | 7 s |
+| `LiveExpiry.cfg` | 4 | 0 | 0 | 0 | 0 | 2 | 95,590 | 32 | 9 s |
+| `LiveExpiryLoss.cfg` | 4 | 0 | 0 | 0 | 1 | 1 | 273,678 | 36 | 26 s |
+| `LiveExpiryUpdate.cfg` | 4 | 0 | 1 | 0 | 0 | 1 | 25,590 | 30 | 3 s |
+| by hand, before Repairs existed | 4 | 1 | 1 | 1 | 1 | 0 | 3,461,620 | 43 | 545 s |
 
 The last run is not part of `check.sh` because of its length. To repeat it, copy
 `LiveRestart.cfg` and set `MaxCrashes` and `MaxRekeys` to 1.
@@ -59,6 +69,7 @@ The last run is not part of `check.sh` because of its length. To repeat it, copy
 
 - both helpers keep running, and keep sending what they have to send;
 - crashes, state losses, updates and unneeded start commands stop at some point;
+- offers and Welcomes stop expiring at some point;
 - a message that is sent again and again arrives in the end;
 - a user whose start command is needed runs it in the end. Sometimes only the
   other user can tell them, because their own helper still shows a session.
@@ -72,8 +83,9 @@ cause a wrong state.
   proof. A fault that needs three updates in one session would be missed.
 - **All cryptography**, including that OpenMLS behaves as the model assumes.
 - **Atomic saves.** The model assumes them; the code has to provide them.
-- **Not modelled:** fragments and reassembly, time and throttling, the JSON
-  protocol, the PSK, the suite, group membership, limits on message counters,
+- **Not modelled:** fragments and reassembly, dates and throttling (an
+  offer or Welcome may expire, or be replaced, at any moment), the JSON protocol, the PSK,
+  the suite, group membership, limits on message counters,
   file permissions and logs (INV-6), a crash between saving and showing a received
   message, clocks that go backwards, and restored backups.
 - **Chat delivery.** Chat is best-effort, and nothing here shows that queued chat

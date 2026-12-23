@@ -14,6 +14,7 @@ CONSTANTS
   MaxForged,   \* highest number the attacker puts in a message it invents
   MaxCrashes,  \* crashes, both sides together
   MaxLosses,   \* losses of all session state, both sides together
+  MaxRepairs,  \* offers and Welcomes that expire or are replaced, both sides together
   Bug          \* a deliberate defect, or "none"
 
 VARIABLES
@@ -88,10 +89,12 @@ Fresh == [
   starting |-> FALSE,     \* the user's start command has not led to a session yet
   offer    |-> 0,         \* B: the offer waiting for a Welcome
   answered |-> 0,         \* A: the newest offer answered so far
+  again    |-> FALSE,     \* A: that answer expired, so the offer may be answered again
   cur      |-> NoSession, \* the installed session
   next     |-> NoSession, \* A: the session B has not confirmed yet
   out      |-> NoMsg,     \* the control message waiting for confirmation
-  last     |-> NoMsg      \* B: the control message accepted last
+  last     |-> NoMsg,     \* B: the control message accepted last
+  held     |-> NoMsg      \* the update or commit that waits while a start command is open
 ]
 
 Init ==
@@ -105,7 +108,8 @@ Init ==
   /\ shown = [p \in Peers |-> [c \in 1..MaxChats |-> 0]]
   /\ clock = 0
   /\ count = [gid |-> 0, update |-> 0, commit |-> 0, chat |-> 0, rekey |-> 0,
-              reacked |-> 0, crash |-> 0, lossA |-> 0, lossB |-> 0, cut |-> 0]
+              reacked |-> 0, crash |-> 0, lossA |-> 0, lossB |-> 0, cut |-> 0,
+              expire |-> 0, redoA |-> 0, redoB |-> 0, back |-> 0]
 
 SameEpoch(s, t) == s.gid = t.gid /\ s.hist = t.hist
 
@@ -130,10 +134,15 @@ Authentic(p, m) == m.ok /\ (m.by = Other(p) \/ Bug = "no pin check")
 -----------------------------------------------------------------------------
 \* What the users do.
 
+\* An update or commit that waits is set aside. If the start command expires, the old
+\* session goes on, and without it that session would be broken.
+Aside(p) == IF Bug = "update dropped" THEN NoMsg ELSE mem[p].out
+
 StartA ==
   /\ asked["A"] < MaxStarts
   /\ ~mem["A"].starting
-  /\ Save("A", [mem["A"] EXCEPT !.starting = TRUE, !.out = NoMsg])
+  /\ Save("A", [mem["A"] EXCEPT !.starting = TRUE, !.out = NoMsg,
+                                !.held = Aside("A")])
   /\ asked' = [asked EXCEPT !["A"] = @ + 1]
   /\ UNCHANGED <<queue, unsent, net, installs, shown, clock, count>>
 
@@ -142,9 +151,37 @@ StartB ==
   /\ ~mem["B"].starting
   /\ clock' = clock + 1
   /\ Save("B", [mem["B"] EXCEPT !.starting = TRUE, !.offer = clock',
-                                !.out = Offer(clock')])
+                                !.out = Offer(clock'), !.held = Aside("B")])
   /\ asked' = [asked EXCEPT !["B"] = @ + 1]
   /\ UNCHANGED <<queue, unsent, net, installs, shown, count>>
+
+\* The user runs start again although an offer or Welcome is waiting, and it can no
+\* longer succeed: the clock or the PSK was wrong. The model allows this at any time,
+\* so it does not need to know the reason. It is not a new consent: asked stays.
+
+RepairsLeft == count.expire + count.redoA + count.redoB < MaxRepairs
+
+\* B replaces its waiting offer.
+RedoB ==
+  /\ RepairsLeft
+  /\ mem["B"].out.type = "offer" \/ Bug = "redo without start"
+  /\ clock' = clock + 1
+  /\ Save("B", [mem["B"] EXCEPT !.offer = clock', !.out = Offer(clock')])
+  /\ count' = [count EXCEPT !.redoB = @ + 1]
+  /\ UNCHANGED <<queue, unsent, net, asked, installs, shown>>
+
+\* A answers the same offer again, with a new session.
+RedoA ==
+  LET a == mem["A"]
+      g == count.gid + 1
+  IN
+  /\ RepairsLeft
+  /\ a.out.type = "welcome"
+  /\ Save("A", [a EXCEPT !.next = NewSession(g, a.next.peer),
+                         !.out = IF Bug = "old answer kept" THEN @
+                                 ELSE Welcome(g, a.answered)])
+  /\ count' = [count EXCEPT !.gid = g, !.redoA = @ + 1]
+  /\ UNCHANGED <<queue, unsent, net, asked, installs, shown, clock>>
 
 Encrypt(p, c) ==
   /\ Save(p, [mem[p] EXCEPT !.cur = Sent(@)])
@@ -241,6 +278,17 @@ Lose(p) ==
                           ELSE [count EXCEPT !.lossB = @ + 1]
   /\ UNCHANGED <<net, asked, installs, shown, clock>>
 
+\* p's waiting offer or Welcome is too old. It may expire at any time, because the
+\* model does not know dates. count.back remembers the update B took up again.
+Expire(p) ==
+  /\ RepairsLeft
+  /\ mem[p].out.type \in {"offer", "welcome"}
+  /\ Save(p, [mem[p] EXCEPT !.starting = FALSE, !.again = (p = "A"), !.offer = 0, !.next = NoSession,
+                            !.out = mem[p].held, !.held = NoMsg])
+  /\ count' = [count EXCEPT !.expire = @ + 1,
+                            !.back = IF p = "B" THEN mem[p].held.n ELSE @]
+  /\ UNCHANGED <<queue, unsent, net, asked, installs, shown, clock>>
+
 SaveLate(p) ==
   /\ Bug = "send first"
   /\ saved' = [saved EXCEPT ![p] = mem[p]]
@@ -249,7 +297,8 @@ SaveLate(p) ==
 -----------------------------------------------------------------------------
 \* Receiving. A message that no action accepts is dropped without any change.
 
-\* A answers an offer that is newer than any it has answered.
+\* A answers an offer that is newer than any it has answered, or the newest one again
+\* if the answer to it expired.
 ReceiveOffer(m) ==
   LET a == mem["A"]
       g == count.gid + 1
@@ -257,8 +306,9 @@ ReceiveOffer(m) ==
   /\ m.type = "offer" /\ Authentic("A", m)
   /\ a.starting \/ Bug = "no consent"
   /\ \/ m.n > a.answered
+     \/ a.again /\ m.n = a.answered /\ Bug # "no second answer"
      \/ Bug = "any offer wins" /\ m.n # a.out.ref /\ g <= MaxStarts + 2
-  /\ Save("A", [a EXCEPT !.answered = m.n, !.next = NewSession(g, m.by),
+  /\ Save("A", [a EXCEPT !.answered = m.n, !.again = FALSE, !.next = NewSession(g, m.by),
                          !.out = Welcome(g, m.n)])
   /\ count' = [count EXCEPT !.gid = g]
   /\ UNCHANGED <<queue, unsent, net, asked, installs, shown, clock>>
@@ -270,7 +320,7 @@ ReceiveWelcome(m) ==
   /\ m.type = "welcome" /\ Authentic("B", m)
   /\ b.offer # 0 /\ m.ref = b.offer
   /\ Save("B", [b EXCEPT !.starting = FALSE, !.offer = 0, !.cur = Sent(s),
-                         !.out = NoMsg, !.last = m])
+                         !.out = NoMsg, !.held = NoMsg, !.last = m])
   /\ Later("B", Ack(s))
   /\ installs' = [installs EXCEPT !["B"] = @ + 1]
   /\ UNCHANGED <<queue, net, asked, shown, clock, count>>
@@ -333,7 +383,8 @@ ReceiveApp(p, m) ==
         /\ Save(p, [s EXCEPT !.cur = c2,
                              !.next = IF confirms THEN NoSession ELSE @,
                              !.starting = @ /\ ~confirms,
-                             !.out = IF done THEN NoMsg ELSE @])
+                             !.out = IF done THEN NoMsg ELSE @,
+                             !.held = IF confirms \/ now THEN NoMsg ELSE @])
         /\ installs' = IF confirms THEN [installs EXCEPT ![p] = @ + 1] ELSE installs
         /\ shown' = IF m.chat = 0 THEN shown
                     ELSE [shown EXCEPT ![p][m.chat] = IF @ = 2 THEN 2 ELSE @ + 1]
@@ -352,10 +403,10 @@ Receive ==
 -----------------------------------------------------------------------------
 
 Next ==
-  \/ StartA \/ StartB \/ Propose \/ Receive
+  \/ StartA \/ StartB \/ RedoA \/ RedoB \/ Propose \/ Receive
   \/ \E p \in Peers : \/ EnterChat(p) \/ SendQueued(p) \/ Rekey(p)
                       \/ SendControl(p) \/ SendUnsent(p)
-                      \/ Crash(p) \/ Lose(p) \/ SaveLate(p)
+                      \/ Crash(p) \/ Lose(p) \/ Expire(p) \/ SaveLate(p)
 
 Spec == Init /\ [][Next]_vars
 
@@ -378,6 +429,8 @@ TypeOK ==
        /\ mem[p].offer \in 0..clock /\ mem[p].answered \in Nat
        /\ mem[p].out.type \in {"none", "offer", "welcome", "update", "commit"}
        /\ mem[p].last.type \in {"none", "welcome", "commit"}
+       /\ mem[p].held.type \in {"none", "update", "commit"}
+       /\ mem[p].again \in BOOLEAN
        /\ queue[p] \in Seq(1..MaxChats)
        /\ \A m \in unsent[p] : m.type = "app" /\ m.by = p
   /\ mem["A"].offer = 0 /\ mem["B"].next = NoSession
@@ -433,6 +486,19 @@ AtMostOnce == \A p \in Peers : \A c \in 1..MaxChats : shown[p][c] <= 1
 
 \* INV-5. The window of accepted counters is a Rust test.
 BoundedBuffers == \A p \in Peers : Len(queue[p]) <= MaxQueue
+
+\* The offer or Welcome that is sent again and again belongs to the start command that
+\* is open, and is the one whose answer will be accepted.
+ControlMatchesState ==
+  LET a == mem["A"]
+      b == mem["B"]
+  IN
+  /\ (a.out.type = "welcome") = (a.next # NoSession)
+  /\ a.next # NoSession =>
+       a.starting /\ ~a.again /\ a.out.gid = a.next.gid /\ a.out.ref = a.answered
+  /\ (b.out.type = "offer") = (b.offer # 0)
+  /\ b.starting = (b.offer # 0) /\ (b.offer # 0 => b.out.n = b.offer)
+  /\ \A p \in Peers : mem[p].held # NoMsg => mem[p].starting
 
 OnlyACommits == \A m \in net : m.type = "commit" => m.by = "A"
 
@@ -493,4 +559,27 @@ NeverReplayedOffer ==
   ~(InSync /\ \E v, w \in net :
       /\ v.type = "welcome" /\ w.type = "welcome" /\ v.ref = w.ref /\ v.gid < w.gid
       /\ mem["A"].cur.gid > w.gid)
+
+\* Both sides installed their first session from the newest offer, after an earlier offer
+\* or Welcome had expired.
+NeverAfterExpiry ==
+  ~(/\ InSync /\ count.expire = 1 /\ \A p \in Peers : installs[p] = 1
+    /\ mem["B"].last.type = "welcome" /\ mem["B"].last.ref = clock)
+
+\* A's second answer to the same offer became the session.
+NeverAfterRedoA ==
+  ~(InSync /\ count.redoA = 1 /\ \E v, w \in net :
+      /\ v.type = "welcome" /\ w.type = "welcome" /\ v.ref = w.ref /\ v.gid < w.gid
+      /\ mem["A"].cur.gid = w.gid)
+
+\* The offer that replaced B's first one became the session.
+NeverAfterRedoB ==
+  ~(/\ InSync /\ count.redoB = 1 /\ asked["B"] = 1
+    /\ mem["B"].last.type = "welcome" /\ mem["B"].last.ref = 2)
+
+\* B's update was set aside by a start command that expired, and then succeeded.
+NeverUpdatedAfterExpiry ==
+  ~(InSync /\ count.back # 0 /\ \E c \in net :
+      /\ c.type = "commit" /\ c.ref = count.back
+      /\ \E i \in DOMAIN mem["B"].cur.hist : mem["B"].cur.hist[i] = c.n)
 ====

@@ -73,7 +73,8 @@ Arrive(slot) ==
 
 Others ==
   /\ \/ Propose \/ Receive \/ Rekey("A")
-     \/ \E p \in Peers : Crash(p) \/ Lose(p)
+     \/ RedoA \/ RedoB
+     \/ \E p \in Peers : Crash(p) \/ Lose(p) \/ Expire(p)
   /\ UNCHANGED <<air, whims>>
 
 LiveNext ==
@@ -90,7 +91,7 @@ Fairness ==
 
 LiveSpec == LiveInit /\ [][LiveNext]_liveVars /\ Fairness
 
-\* Crashes, losses, updates and unneeded starts are bounded, so they stop at some
-\* point. From then on nothing may keep the two sides apart.
+\* Crashes, losses, updates, unneeded starts and expiries are bounded, so they stop at
+\* some point. From then on nothing may keep the two sides apart.
 Convergence == []<>InSync
 ====

@@ -6,9 +6,9 @@ removed once to see that a test fails.
 
 ## 1. Model
 
-- [ ] 1.1 Add `Expire`, `RedoA` and `RedoB` to `Session.tla` as in D11, switched off in the existing configurations; verify that their state counts do not change
-- [ ] 1.2 Fix the two mistakes TLC found (D9, D7), and add safety and liveness configurations with the new actions and four reachability checks; verify with TLC that every property holds and all four states are reached
-- [ ] 1.3 Add broken variants: `RedoA` keeps the old Welcome, `RedoB` without an open start, a dropped update, and no second answer after an expiry; verify that TLC finds the violation it should; update `formal/README.md` with bounds and state counts
+- [x] 1.1 Add `Expire`, `RedoA` and `RedoB` to `Session.tla` as in D11, switched off in the existing configurations; verify that their state counts do not change
+- [x] 1.2 Fix the two mistakes TLC found (D9, D7), and add safety and liveness configurations with the new actions and four reachability checks; verify with TLC that every property holds and all four states are reached
+- [x] 1.3 Add broken variants: `RedoA` keeps the old Welcome, `RedoB` without an open start, a dropped update, and no second answer after an expiry; verify that TLC finds the violation it should; update `formal/README.md` with bounds and state counts
 
 ## 2. Database
 

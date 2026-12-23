@@ -4,7 +4,7 @@
 //! killed at every changed row in turn. What it leaves must be the complete old
 //! state, or a new state that the other side can really continue with.
 
-use super::Store;
+use super::{FILE, Json, Store, StoreError, configure, connect};
 use crate::crash;
 use crate::crash::testing::{child_dir, child_finishes};
 use ed25519_dalek::SigningKey;
@@ -16,10 +16,9 @@ use openmls::prelude::{
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider;
-use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
+use openmls_sqlite_storage::SqliteStorageProvider;
 use rusqlite::Connection;
 use rusqlite::types::Value;
-use serde::{Serialize, de::DeserializeOwned};
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -30,32 +29,17 @@ const FILES: [&str; 4] = ["a/session.db", "a/seed", "b/session.db", "b/seed"];
 
 type Failure = Box<dyn Error>;
 
-#[derive(Default)]
-struct Json;
-
-impl Codec for Json {
-    type Error = serde_json::Error;
-
-    fn to_vec<T: Serialize>(value: &T) -> Result<Vec<u8>, Self::Error> {
-        serde_json::to_vec(value)
-    }
-
-    fn from_slice<T: DeserializeOwned>(slice: &[u8]) -> Result<T, Self::Error> {
-        serde_json::from_slice(slice)
-    }
-}
-
 struct Provider<'a> {
     crypto: CryptoProvider,
     storage: SqliteStorageProvider<Json, &'a Connection>,
 }
 
 impl<'a> Provider<'a> {
-    fn new(connection: &'a Connection) -> Self {
-        Self {
-            crypto: CryptoProvider::new().unwrap(),
+    fn new(connection: &'a Connection) -> Result<Self, Failure> {
+        Ok(Self {
+            crypto: CryptoProvider::new()?,
             storage: SqliteStorageProvider::new(connection),
-        }
+        })
     }
 }
 
@@ -106,12 +90,8 @@ fn new_side(dir: &Path) -> Store {
     fs::write(dir.join("seed"), seed).unwrap();
     Store::create(dir).unwrap();
     let mut store = Store::open(dir).unwrap();
-    SqliteStorageProvider::<Json, _>::new(&mut store.connection)
-        .run_migrations()
-        .unwrap();
     store
-        .connection
-        .execute_batch("CREATE TABLE outbox (message BLOB NOT NULL)")
+        .save(|connection| connection.execute_batch("CREATE TABLE outbox (message BLOB NOT NULL)"))
         .unwrap();
     store
 }
@@ -122,35 +102,52 @@ fn receive(message: &MlsMessageOut) -> Result<MlsMessageIn, Failure> {
     )?)
 }
 
+/// Opens the database without comparing the checksum, which would hide what a kill left.
+fn open_unchecked(dir: &Path) -> Store {
+    let connection = connect(&dir.join(FILE)).unwrap();
+    configure(&connection).unwrap();
+    Store { connection }
+}
+
 /// Two sides, A and B, with one group between them.
 fn prepare() -> TempDir {
     let root = tempfile::tempdir().unwrap();
     let (dir_a, dir_b) = (root.path().join("a"), root.path().join("b"));
-    let (store_a, store_b) = (new_side(&dir_a), new_side(&dir_b));
+    let (mut store_a, mut store_b) = (new_side(&dir_a), new_side(&dir_b));
+    let result: Result<(), Failure> = store_a.save(|connection_a| {
+        store_b.save(|connection_b| {
+            connect_sides(connection_a, &signer(&dir_a), connection_b, &signer(&dir_b));
+            Ok(())
+        })
+    });
+    result.unwrap();
+    root
+}
+
+fn connect_sides(
+    connection_a: &Connection,
+    signer_a: &SignatureKeyPair,
+    connection_b: &Connection,
+    signer_b: &SignatureKeyPair,
+) {
     let (a, b) = (
-        Provider::new(&store_a.connection),
-        Provider::new(&store_b.connection),
+        Provider::new(connection_a).unwrap(),
+        Provider::new(connection_b).unwrap(),
     );
-    let (signer_a, signer_b) = (signer(&dir_a), signer(&dir_b));
 
     let offer = KeyPackage::builder()
-        .build(SUITE, &b, &signer_b, credential("b", &signer_b))
+        .build(SUITE, &b, signer_b, credential("b", signer_b))
         .unwrap();
     let config = MlsGroupCreateConfig::builder()
         .ciphersuite(SUITE)
         .use_ratchet_tree_extension(true)
         .max_past_epochs(1)
         .build();
-    let mut group = MlsGroup::new_with_group_id(
-        &a,
-        &signer_a,
-        &config,
-        group_id(),
-        credential("a", &signer_a),
-    )
-    .unwrap();
+    let mut group =
+        MlsGroup::new_with_group_id(&a, signer_a, &config, group_id(), credential("a", signer_a))
+            .unwrap();
     let (_, welcome, _) = group
-        .add_members(&a, &signer_a, &[offer.key_package().clone()])
+        .add_members(&a, signer_a, &[offer.key_package().clone()])
         .unwrap();
     group.merge_pending_commit(&a).unwrap();
 
@@ -161,7 +158,6 @@ fn prepare() -> TempDir {
         .unwrap()
         .into_group(&b)
         .unwrap();
-    root
 }
 
 fn copy(root: &Path) -> TempDir {
@@ -176,12 +172,12 @@ fn copy(root: &Path) -> TempDir {
 }
 
 fn load(provider: &Provider<'_>) -> Result<MlsGroup, Failure> {
-    MlsGroup::load(&provider.storage, &group_id())?.ok_or_else(|| "no group".into())
+    MlsGroup::load(provider.storage(), &group_id())?.ok_or_else(|| "no group".into())
 }
 
 /// What A does for a key update: commit, apply it, and store the message to send.
 fn update(connection: &Connection, signer: &SignatureKeyPair) -> Result<(), Failure> {
-    let provider = Provider::new(connection);
+    let provider = Provider::new(connection).unwrap();
     let mut group = load(&provider)?;
     let commit = group
         .self_update(&provider, signer, LeafNodeParameters::default())?
@@ -242,10 +238,10 @@ fn send(
 /// Checks that A is in the next epoch, and that B can follow with the stored commit.
 fn check_new(root: &Path, old_epoch: u64) -> Result<(), Failure> {
     let (dir_a, dir_b) = (root.join("a"), root.join("b"));
-    let (store_a, store_b) = (Store::open(&dir_a)?, Store::open(&dir_b)?);
+    let (store_a, store_b) = (open_unchecked(&dir_a), Store::open(&dir_b)?);
     let (a, b) = (
-        Provider::new(&store_a.connection),
-        Provider::new(&store_b.connection),
+        Provider::new(&store_a.connection).unwrap(),
+        Provider::new(&store_b.connection).unwrap(),
     );
     let (mut group_a, mut group_b) = (load(&a)?, load(&b)?);
     if group_a.epoch().as_u64() != old_epoch + 1 || group_a.pending_commit().is_some() {
@@ -284,6 +280,8 @@ struct Counts {
     interrupted: usize,
     old: usize,
     new: usize,
+    /// What the checksum found.
+    refused: usize,
     mixed: Vec<String>,
 }
 
@@ -292,7 +290,9 @@ fn kill_everywhere(child: &str) -> Counts {
     let template = prepare();
     let (before, old_epoch) = {
         let store = Store::open(&template.path().join("a")).unwrap();
-        let epoch = load(&Provider::new(&store.connection)).unwrap().epoch();
+        let epoch = load(&Provider::new(&store.connection).unwrap())
+            .unwrap()
+            .epoch();
         (contents(&store.connection), epoch.as_u64())
     };
     let untouched = fs::read(template.path().join("a/session.db")).unwrap();
@@ -307,7 +307,13 @@ fn kill_everywhere(child: &str) -> Counts {
         {
             counts.interrupted += 1;
         }
-        let mut store = Store::open(&dir_a).unwrap();
+        // This also applies the journal.
+        match Store::open(&dir_a) {
+            Ok(_) => {}
+            Err(StoreError::Damaged(_)) => counts.refused += 1,
+            Err(error) => panic!("stop {stop_at}: {error}"),
+        }
+        let mut store = open_unchecked(&dir_a);
         if contents(&store.connection) == before {
             counts.old += 1;
             // The old state must also be usable.
@@ -333,22 +339,25 @@ fn kill_everywhere(child: &str) -> Counts {
 
 /// With almost no cache, SQLite writes to the file during the transaction. It would
 /// otherwise do so only while committing, where no kill can be placed.
-fn open_with_small_cache(dir: &Path) -> Store {
-    let store = Store::open(dir).unwrap();
+fn use_small_cache(store: &Store) {
     store
         .connection
         .execute_batch("PRAGMA cache_size = 1; PRAGMA cache_spill = 1")
         .unwrap();
-    store
 }
 
 /// Makes every changed row a point at which the child can be killed.
-fn open_with_points(dir: &Path) -> Store {
-    let mut store = open_with_small_cache(dir);
+fn add_points(store: &mut Store) {
+    use_small_cache(store);
     store
         .connection
         .update_hook(Some(|_, _: &str, _: &str, _| crash::point()))
         .unwrap();
+}
+
+fn open_with_points(dir: &Path) -> Store {
+    let mut store = Store::open(dir).unwrap();
+    add_points(&mut store);
     store
 }
 
@@ -364,6 +373,7 @@ fn child_without_transaction() {
 fn without_a_transaction_a_kill_leaves_a_mixed_state() {
     let counts = kill_everywhere("store::kill_test::child_without_transaction");
     assert!(!counts.mixed.is_empty(), "{counts:?}");
+    assert!(counts.refused >= counts.mixed.len(), "{counts:?}");
 }
 
 #[test]
@@ -379,6 +389,7 @@ fn child_with_transaction() {
 fn a_kill_leaves_the_old_or_the_new_state() {
     let counts = kill_everywhere("store::kill_test::child_with_transaction");
     assert!(counts.mixed.is_empty(), "{counts:?}");
+    assert_eq!(counts.refused, 0, "{counts:?}");
     assert!(counts.old > 0 && counts.new > 1, "{counts:?}");
     assert!(counts.interrupted > 0, "{counts:?}");
 }
@@ -392,7 +403,8 @@ fn a_full_disk_leaves_the_old_state() {
     for extra_pages in 0.. {
         let copy = copy(template.path());
         let dir = copy.path().join("a");
-        let mut store = open_with_small_cache(&dir);
+        let mut store = Store::open(&dir).unwrap();
+        use_small_cache(&store);
         let before = contents(&store.connection);
         let pages: i64 = store
             .connection

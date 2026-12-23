@@ -1,25 +1,74 @@
 //! `session.db`: everything that changes with the session.
 
 use crate::{crash, files};
+use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
+use serde::{Serialize, de::DeserializeOwned};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 use std::path::Path;
+
+mod seal;
 
 /// The name of the database in the state directory.
 pub const FILE: &str = "session.db";
 
 /// Marks a database as ours: "chut" in ASCII.
 const APPLICATION_ID: u32 = 0x6368_7574;
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 const SCHEMA: &str = "
     CREATE TABLE helper (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         running INTEGER NOT NULL CHECK (running IN (0, 1))
     ) STRICT;
     INSERT INTO helper (id, running) VALUES (1, 0);
+
+    -- The one session and what is needed to start it. The keys are in OpenMLS's tables.
+    CREATE TABLE session (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        -- The fingerprint of the peer it belongs to.
+        peer BLOB CHECK (length(peer) = 32),
+        -- The start command of the user is still open.
+        starting INTEGER NOT NULL CHECK (starting IN (0, 1)),
+        -- The ID of the installed group.
+        current BLOB,
+        -- A: the ID of the group that B has not confirmed yet.
+        next BLOB,
+        -- The date of the newest offer that A has answered or B has made.
+        newest_offer INTEGER,
+        -- A: the bytes of that offer until a session exists.
+        answered_offer BLOB,
+        -- A: SHA-256 of the pre-shared key in the waiting Welcome.
+        psk_used BLOB CHECK (length(psk_used) = 32),
+        -- The waiting offer or Welcome, exactly as sent, and its date.
+        control BLOB,
+        control_date INTEGER,
+        -- SHA-256 of the control message or acknowledgement accepted last.
+        accepted BLOB CHECK (length(accepted) = 32),
+        -- B: the acknowledgement, exactly as sent.
+        ack BLOB,
+        CHECK ((control IS NULL) = (control_date IS NULL)),
+        CHECK (next IS NULL OR control IS NOT NULL)
+    ) STRICT;
+    INSERT INTO session (id, starting) VALUES (1, 0);
 ";
+
+/// How OpenMLS writes its values into the database.
+#[derive(Default)]
+pub struct Json;
+
+impl Codec for Json {
+    type Error = serde_json::Error;
+
+    fn to_vec<T: Serialize>(value: &T) -> Result<Vec<u8>, Self::Error> {
+        serde_json::to_vec(value)
+    }
+
+    fn from_slice<T: DeserializeOwned>(slice: &[u8]) -> Result<T, Self::Error> {
+        serde_json::from_slice(slice)
+    }
+}
 
 /// Why the database cannot be used.
 #[derive(Debug)]
@@ -32,6 +81,8 @@ pub enum StoreError {
     Io(io::Error),
     /// SQLite failed for another reason.
     Database(rusqlite::Error),
+    /// The tables of OpenMLS could not be created.
+    Tables(String),
 }
 
 impl fmt::Display for StoreError {
@@ -41,6 +92,7 @@ impl fmt::Display for StoreError {
             Self::Damaged(reason) => write!(formatter, "{FILE} is damaged: {reason}"),
             Self::Io(error) => write!(formatter, "{FILE}: {error}"),
             Self::Database(error) => write!(formatter, "{FILE}: {error}"),
+            Self::Tables(error) => write!(formatter, "{FILE}: {error}"),
         }
     }
 }
@@ -86,10 +138,16 @@ impl Store {
         crash::point();
         let mut connection = connect(&temporary)?;
         configure(&connection)?;
+        SqliteStorageProvider::<Json, _>::new(&mut connection)
+            .run_migrations()
+            .map_err(|error| StoreError::Tables(error.to_string()))?;
+        crash::point();
         let transaction = connection.transaction()?;
         transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.execute_batch(SCHEMA)?;
+        transaction.execute_batch(seal::SCHEMA)?;
+        seal::write(&transaction)?;
         crash::point();
         transaction.commit()?;
         connection.close().map_err(|(_, error)| error)?;
@@ -132,6 +190,11 @@ impl Store {
             .map(|_| ())
     }
 
+    /// Reads something without changing anything.
+    pub fn read<T>(&self, read: impl FnOnce(&Connection) -> T) -> T {
+        read(&self.connection)
+    }
+
     /// Makes several changes and saves all of them, or none if one fails.
     pub fn save<T, E: From<rusqlite::Error>>(
         &mut self,
@@ -141,6 +204,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let value = change(&transaction)?;
+        seal::write(&transaction)?;
         crash::point();
         transaction.commit()?;
         crash::point();
@@ -166,6 +230,12 @@ fn check_header(path: &Path) -> Result<(), StoreError> {
     if header.get(68..72) != Some(&APPLICATION_ID.to_be_bytes()) {
         return Err(StoreError::Damaged("it belongs to another program"));
     }
+    if header.get(60..64) == Some(&1_u32.to_be_bytes()) {
+        return Err(StoreError::Damaged(
+            "an earlier version of chut made it, and it holds no session. Delete it; your \
+             identity and pin stay valid",
+        ));
+    }
     if header.get(60..64) != Some(&SCHEMA_VERSION.to_be_bytes()) {
         return Err(StoreError::Damaged("its version is unknown"));
     }
@@ -180,19 +250,18 @@ fn connect(path: &Path) -> Result<Connection, rusqlite::Error> {
     )
 }
 
-/// Structure only: SQLite has no checksums, so it does not notice a changed value.
 fn check_contents(connection: &Connection) -> Result<(), StoreError> {
     configure(connection)?;
     let result: String = connection.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
     if result != "ok" {
         return Err(StoreError::Damaged("its structure is inconsistent"));
     }
-    match running(connection) {
-        Err(rusqlite::Error::QueryReturnedNoRows) => {
-            Err(StoreError::Damaged("its content is incomplete"))
-        }
-        result => Ok(result.map(|_| ())?),
+    if !seal::is_intact(connection)? {
+        return Err(StoreError::Damaged(
+            "its content has changed since it was saved",
+        ));
     }
+    Ok(())
 }
 
 fn running(connection: &Connection) -> Result<bool, rusqlite::Error> {
@@ -323,17 +392,17 @@ mod tests {
     }
 
     /// The file must be refused as damaged, and nothing in the directory changed.
-    fn assert_damaged(what: &str, contents: &[u8]) {
+    fn assert_damaged(what: &str, contents: &[u8]) -> String {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
         fs::write(&path, contents).unwrap();
         let result = Store::open(dir.path()).map(|_| ());
-        assert!(
-            matches!(result, Err(StoreError::Damaged(_))),
-            "{what}: {result:?}"
-        );
+        let Err(StoreError::Damaged(message)) = result else {
+            panic!("{what}: {result:?}");
+        };
         assert_eq!(fs::read(&path).unwrap(), contents, "{what} was changed");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "{what}");
+        message.to_owned()
     }
 
     #[test]
@@ -349,8 +418,13 @@ mod tests {
         assert_damaged("second page overwritten", &wrecked);
 
         let mut newer = good.clone();
-        newer[63] = 2;
+        newer[63] = 3;
         assert_damaged("newer version", &newer);
+
+        let mut older = good.clone();
+        older[63] = 1;
+        let message = assert_damaged("older version", &older);
+        assert!(message.contains("Delete it"), "{message}");
 
         let mut unreadable = good.clone();
         unreadable[47] = 0xff;

@@ -12,9 +12,9 @@ removed once to see that a test fails.
 
 ## 2. Database
 
-- [ ] 2.1 Move the four OpenMLS crates into the program (D12); verify that `Cargo.lock` is unchanged and that the user's `cargo audit` finds nothing new
-- [ ] 2.2 Create OpenMLS's tables and chut's row with schema version 2 (D3); verify that a version 1 file is refused and unchanged, and that a kill while creating leaves a complete file or none
-- [ ] 2.3 Add the checksum (D4); verify that one changed value in any table is `state_damaged`, that the file is left alone, and that every way of saving updates the checksum
+- [x] 2.1 Move the four OpenMLS crates into the program (D12); verify that `Cargo.lock` is unchanged and that the user's `cargo audit` finds nothing new
+- [x] 2.2 Create OpenMLS's tables and chut's row with schema version 2 (D3); verify that a version 1 file is refused and unchanged, and that a kill while creating leaves a complete file or none
+- [x] 2.3 Add the checksum (D4); verify that one changed value in any table is `state_damaged`, that the file is left alone, and that every way of saving updates the checksum
 
 ## 3. MLS
 

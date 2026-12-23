@@ -2,79 +2,19 @@
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use chut::frame::{Room, split};
+mod common;
+
+use chut::frame::{Room, parse, split};
+use common::{HELLO, HIGHEST, Helper, LOWEST, STATUS, error, irc_line, new_state, pin, set_mode};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread;
 use std::time::Duration;
-use tempfile::TempDir;
-
-const HELLO: &str = r#"{"type":"hello","v":1}"#;
-const LOWEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-const HIGHEST: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
-
-struct Helper {
-    process: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-}
-
-impl Helper {
-    fn start(state: &Path) -> Self {
-        Self::start_with(state, &[])
-    }
-
-    fn start_with(state: &Path, options: &[&str]) -> Self {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_chut"))
-            .args(["helper", "--state-dir"])
-            .arg(state)
-            .args(options)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let input = process.stdin.take().unwrap();
-        let output = BufReader::new(process.stdout.take().unwrap());
-        Self {
-            process,
-            input,
-            output,
-        }
-    }
-
-    fn event(&mut self) -> Value {
-        let mut line = String::new();
-        self.output.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).unwrap()
-    }
-
-    fn ask(&mut self, line: &str) -> Value {
-        writeln!(self.input, "{line}").unwrap();
-        self.event()
-    }
-
-    /// Closes the input and returns the remaining events and the exit code.
-    fn finish(self) -> (Vec<Value>, i32) {
-        let Self {
-            mut process,
-            input,
-            output,
-        } = self;
-        drop(input);
-        let events = output
-            .lines()
-            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
-            .collect();
-        (events, process.wait().unwrap().code().unwrap())
-    }
-}
 
 /// Everything a helper says to this input, and its exit code.
 fn talk_bytes(state: &Path, input: &[u8]) -> (Vec<Value>, i32) {
@@ -87,34 +27,6 @@ fn talk_bytes(state: &Path, input: &[u8]) -> (Vec<Value>, i32) {
 fn talk(state: &Path, lines: &[&str]) -> (Vec<Value>, i32) {
     let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
     talk_bytes(state, input.as_bytes())
-}
-
-/// A directory with a new identity, and its fingerprint.
-fn new_state() -> (TempDir, PathBuf, String) {
-    let root = tempfile::tempdir().unwrap();
-    let state = root.path().join("state");
-    let output = Command::new(env!("CARGO_BIN_EXE_chut"))
-        .args(["init", "--state-dir"])
-        .arg(&state)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let fingerprint = String::from_utf8(output.stdout).unwrap().trim().to_owned();
-    (root, state, fingerprint)
-}
-
-fn pin(fingerprint: &str) -> String {
-    json!({"type": "pin", "fingerprint": fingerprint}).to_string()
-}
-
-/// The code of an error event, and whether it is fatal.
-fn error(event: &Value) -> (&str, bool) {
-    assert_eq!(event["type"], "error", "{event}");
-    assert!(!event["message"].as_str().unwrap().is_empty());
-    (
-        event["code"].as_str().unwrap(),
-        event["fatal"].as_bool().unwrap(),
-    )
 }
 
 fn snapshot(path: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -228,10 +140,6 @@ fn exposed_or_damaged_state_ends_the_helper_and_stays_as_it_is() {
         let mut digit_changed = good.clone();
         digit_changed[20] ^= 1;
         for bad in [Vec::new(), good[..good.len() - 1].to_vec(), digit_changed] {
-            // A changed byte in the middle of the database is not always damage.
-            if name == "session.db" && bad.len() == good.len() {
-                continue;
-            }
             fs::write(&path, &bad).unwrap();
             let (events, code) = talk(&state, &[HELLO]);
             assert_eq!(error(&events[0]), ("state_damaged", true), "{name}");
@@ -241,6 +149,25 @@ fn exposed_or_damaged_state_ends_the_helper_and_stays_as_it_is() {
         fs::write(&path, good).unwrap();
     }
     assert_eq!(talk(&state, &[HELLO]).1, 0);
+}
+
+#[test]
+fn one_changed_value_in_the_session_is_damage() {
+    let (_root, state, _) = new_state();
+    assert_eq!(talk(&state, &[HELLO]).1, 0);
+    let path = state.join("session.db");
+    let database = rusqlite::Connection::open(&path).unwrap();
+    database
+        .execute("UPDATE session SET starting = 1", [])
+        .unwrap();
+    database.close().unwrap();
+    let changed = fs::read(&path).unwrap();
+
+    let (events, code) = talk(&state, &[HELLO]);
+
+    assert_eq!(error(&events[0]), ("state_damaged", true));
+    assert_eq!((events.len(), code), (1, 1));
+    assert_eq!(fs::read(&path).unwrap(), changed);
 }
 
 #[test]
@@ -279,7 +206,7 @@ fn a_pin_changes_only_by_a_valid_pin_command() {
     for wrong in [&HIGHEST[..16], &HIGHEST.to_uppercase(), "", "é"] {
         assert_eq!(error(&helper.ask(&pin(wrong))), ("bad_command", false));
     }
-    helper.ask(r#"{"type":"start"}"#);
+    assert_eq!(helper.ask(r#"{"type":"start"}"#)["state"], "offered");
     assert_eq!(fs::read(state.join("pin")).unwrap(), saved);
 
     let replaced = helper.ask(&pin(HIGHEST));
@@ -287,6 +214,8 @@ fn a_pin_changes_only_by_a_valid_pin_command() {
         (&replaced["fingerprint"], &replaced["role"]),
         (&json!(HIGHEST), &json!("A"))
     );
+    // The start command above belonged to the old peer.
+    assert_eq!(helper.event()["state"], "none");
     assert_eq!(helper.finish(), (vec![], 0));
     assert_eq!(talk(&state, &[HELLO]).0[0]["role"], "A");
 }
@@ -302,15 +231,11 @@ fn without_a_session_nothing_is_sent() {
     let start = helper.ask(r#"{"type":"start"}"#);
     assert_eq!(error(&start), ("refused", false));
     assert!(start["message"].as_str().unwrap().contains("pin"));
-    helper.ask(&pin(LOWEST));
-    let start = helper.ask(r#"{"type":"start"}"#);
-    assert_eq!(error(&start), ("refused", false));
-    assert!(
-        start["message"]
-            .as_str()
-            .unwrap()
-            .contains("not implemented")
-    );
+    // A has nothing to send before B's offer arrives.
+    helper.ask(&pin(HIGHEST));
+    let waiting = json!({"type": "session", "state": "waiting_for_offer", "epoch": null,
+        "chat_paused": true});
+    assert_eq!(helper.ask(r#"{"type":"start"}"#), waiting);
 
     assert_eq!(
         error(&helper.ask(r#"{"type":"rekey"}"#)),
@@ -331,7 +256,7 @@ fn without_a_session_nothing_is_sent() {
         r#"{{"type":"irc_state","connected":true,"target":"peer","prefix_len":60}}"#
     )
     .unwrap();
-    assert_eq!(helper.ask(r#"{"type":"status"}"#), none);
+    assert_eq!(helper.ask(r#"{"type":"status"}"#), waiting);
     assert_eq!(helper.finish(), (vec![], 0));
 }
 
@@ -379,10 +304,6 @@ fn shutdown_and_end_of_input_stop_the_helper() {
     let (events, code) = talk_bytes(&state, input.as_bytes());
     assert_eq!((events.len(), code), (1, 0));
     assert!(!state.join("pin").exists());
-}
-
-fn set_mode(path: &Path, mode: u32) {
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
 #[test]
@@ -489,12 +410,6 @@ fn a_script_that_disappears_is_an_unclean_stop() {
     assert_eq!(status.code(), Some(1));
     let (events, _) = talk(&state, &[HELLO]);
     assert_eq!(error(&events[1]), ("unclean_stop", false));
-}
-
-const STATUS: &str = r#"{"type":"status"}"#;
-
-fn irc_line(text: &str) -> String {
-    json!({"type": "irc_line", "text": text}).to_string()
 }
 
 #[test]
@@ -614,7 +529,9 @@ proptest! {
         prop_assert_eq!(code, 0);
         prop_assert_eq!(&events[events.len() - 1]["type"], "session");
         for event in &events {
-            prop_assert_ne!(&event["type"], "send_line");
+            if event["type"] == "send_line" {
+                prop_assert!(matches!(parse(event["text"].as_str().unwrap()), Some(Ok(_))));
+            }
             prop_assert_ne!(&event["fatal"], true);
         }
     }

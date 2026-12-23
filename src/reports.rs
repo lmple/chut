@@ -1,59 +1,24 @@
 //! Limits the reports that anyone on the network can cause (ERR-5).
 
-use crate::error::Code;
+use crate::error::{Code, Failure};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// Within this time a code is reported once, and further ones are only counted.
 const PERIOD: Duration = Duration::from_secs(60);
 
-/// What can be wrong with something that is not authenticated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Cause {
-    /// A line is damaged, or not exactly a frame.
-    BadFrame,
-    /// A line is of another version.
-    UnsupportedVersion,
-    /// A message belongs to no session.
-    UnknownSession,
-}
-
-impl Cause {
-    /// Its error code.
-    pub fn code(self) -> Code {
-        match self {
-            Self::BadFrame => Code::BadFrame,
-            Self::UnsupportedVersion => Code::UnsupportedVersion,
-            Self::UnknownSession => Code::UnknownSession,
-        }
-    }
-
-    /// What the user is told.
-    pub fn text(self) -> &'static str {
-        match self {
-            Self::BadFrame => "a damaged or invalid chut line arrived and was ignored",
-            Self::UnsupportedVersion => {
-                "a line of another chut version arrived and was ignored. You and your peer \
-                 must use the same version"
-            }
-            Self::UnknownSession => {
-                "a message arrived, but there is no session to read it with. You and your \
-                 peer must both run start"
-            }
-        }
-    }
-}
-
 /// What was reported lately.
 #[derive(Debug, Default)]
 pub struct Reports {
-    periods: BTreeMap<Cause, Period>,
+    periods: BTreeMap<Code, Period>,
 }
 
 #[derive(Debug)]
 struct Period {
     ends: Instant,
     held_back: u32,
+    /// The latest one that was held back.
+    message: String,
 }
 
 impl Period {
@@ -61,33 +26,38 @@ impl Period {
         Self {
             ends: now + PERIOD,
             held_back: 0,
+            message: String::new(),
         }
     }
 }
 
 impl Reports {
-    /// Notes that something went wrong. Returns whether to report it now. If not, it is
-    /// part of a later count.
-    pub fn add(&mut self, cause: Cause, now: Instant) -> bool {
-        if let Some(period) = self.periods.get_mut(&cause)
+    /// Notes that something was refused. Returns it if it is to be reported now. If not,
+    /// it is part of a later count.
+    pub fn add(&mut self, failure: Failure, now: Instant) -> Option<Failure> {
+        if let Some(period) = self.periods.get_mut(&failure.code)
             && (now < period.ends || period.held_back > 0)
         {
             period.held_back = period.held_back.saturating_add(1);
-            return false;
+            period.message = failure.message;
+            return None;
         }
-        self.periods.insert(cause, Period::new(now));
-        true
+        self.periods.insert(failure.code, Period::new(now));
+        Some(failure)
     }
 
-    /// How often something went wrong without a report. To be called until there is
-    /// nothing.
-    pub fn poll(&mut self, now: Instant) -> Option<(Cause, u32)> {
+    /// How often something was refused without a report, with the latest message. To be
+    /// called until there is nothing.
+    pub fn poll(&mut self, now: Instant) -> Option<Failure> {
         let is_due = |period: &Period| period.held_back > 0 && period.ends <= now;
-        let (cause, period) = self.periods.iter_mut().find(|(_, period)| is_due(period))?;
-        let count = period.held_back;
+        let (code, period) = self.periods.iter_mut().find(|(_, period)| is_due(period))?;
+        let message = format!(
+            "{} more within a minute, the last one: {}",
+            period.held_back, period.message
+        );
         // The count is a report too.
         *period = Period::new(now);
-        Some((*cause, count))
+        Some(Failure::new(*code, message))
     }
 
     /// When `poll` has a count.
@@ -101,64 +71,93 @@ impl Reports {
 mod tests {
     use super::*;
 
+    fn add(reports: &mut Reports, code: Code, now: Instant) -> bool {
+        let failure = Failure::new(code, "text");
+        let reported = reports.add(failure.clone(), now);
+        assert!(reported.is_none() || reported == Some(failure));
+        reported.is_some()
+    }
+
+    fn poll(reports: &mut Reports, now: Instant) -> Option<(Code, u32)> {
+        let Failure { code, message } = reports.poll(now)?;
+        let (count, rest) = message.split_once(' ').unwrap();
+        assert_eq!(rest, "more within a minute, the last one: text");
+        Some((code, count.parse().unwrap()))
+    }
+
     #[test]
     fn a_flood_gives_one_report_and_one_count_per_minute() {
         let (mut reports, start) = (Reports::default(), Instant::now());
         let at = |seconds: u64| start + Duration::from_secs(seconds);
-        assert!(reports.add(Cause::BadFrame, start));
+        assert!(add(&mut reports, Code::BadFrame, start));
         for _ in 0..999 {
-            assert!(!reports.add(Cause::BadFrame, at(30)));
+            assert!(!add(&mut reports, Code::BadFrame, at(30)));
         }
         assert_eq!(reports.deadline(), Some(at(60)));
-        assert_eq!(reports.poll(at(59)), None);
+        assert_eq!(poll(&mut reports, at(59)), None);
         // It is counted, even if it comes before the count was asked for.
-        assert!(!reports.add(Cause::BadFrame, at(60)));
-        assert_eq!(reports.poll(at(60)), Some((Cause::BadFrame, 1000)));
-        assert_eq!(reports.poll(at(60)), None);
+        assert!(!add(&mut reports, Code::BadFrame, at(60)));
+        assert_eq!(poll(&mut reports, at(60)), Some((Code::BadFrame, 1000)));
+        assert_eq!(poll(&mut reports, at(60)), None);
 
         // The count is a report too, so the next minute starts with it.
         assert_eq!(reports.deadline(), None);
-        assert!(!reports.add(Cause::BadFrame, at(119)));
+        assert!(!add(&mut reports, Code::BadFrame, at(119)));
         assert_eq!(reports.deadline(), Some(at(120)));
-        assert_eq!(reports.poll(at(120)), Some((Cause::BadFrame, 1)));
-        assert_eq!(reports.poll(at(180)), None);
-        assert!(reports.add(Cause::BadFrame, at(180)));
+        assert_eq!(poll(&mut reports, at(120)), Some((Code::BadFrame, 1)));
+        assert_eq!(poll(&mut reports, at(180)), None);
+        assert!(add(&mut reports, Code::BadFrame, at(180)));
+    }
+
+    #[test]
+    fn the_count_has_the_latest_message() {
+        let (mut reports, now) = (Reports::default(), Instant::now());
+        for text in ["first", "second", "third"] {
+            reports.add(Failure::new(Code::RejectedMessage, text), now);
+        }
+        let count = reports.poll(now + PERIOD).unwrap();
+        assert_eq!(count.message, "2 more within a minute, the last one: third");
     }
 
     #[test]
     fn each_code_has_its_own_limit() {
         let (mut reports, now) = (Reports::default(), Instant::now());
-        for cause in [
-            Cause::BadFrame,
-            Cause::UnsupportedVersion,
-            Cause::UnknownSession,
-        ] {
-            assert!(reports.add(cause, now));
-            assert!(!reports.add(cause, now));
+        let codes = [
+            Code::BadFrame,
+            Code::UnsupportedVersion,
+            Code::UnknownSession,
+            Code::RejectedMessage,
+            Code::UnpinnedIdentity,
+            Code::UnsupportedSuite,
+            Code::PskMismatch,
+        ];
+        for code in codes {
+            assert!(add(&mut reports, code, now));
+            assert!(!add(&mut reports, code, now));
         }
         let later = now + PERIOD;
         let counts: Vec<_> = std::iter::from_fn(|| reports.poll(later)).collect();
-        assert_eq!(counts.len(), 3);
+        assert_eq!(counts.len(), codes.len());
     }
 
     #[test]
     fn the_earliest_count_comes_first() {
         let (mut reports, start) = (Reports::default(), Instant::now());
         let second = Duration::from_secs(1);
-        for (cause, now) in [
-            (Cause::UnknownSession, start),
-            (Cause::BadFrame, start + second),
+        for (code, now) in [
+            (Code::UnknownSession, start),
+            (Code::BadFrame, start + second),
         ] {
-            assert!(reports.add(cause, now));
-            assert!(!reports.add(cause, now));
+            assert!(add(&mut reports, code, now));
+            assert!(!add(&mut reports, code, now));
         }
-        for (cause, ends) in [
-            (Cause::UnknownSession, start + PERIOD),
-            (Cause::BadFrame, start + PERIOD + second),
+        for (code, ends) in [
+            (Code::UnknownSession, start + PERIOD),
+            (Code::BadFrame, start + PERIOD + second),
         ] {
             assert_eq!(reports.deadline(), Some(ends));
-            assert_eq!(reports.poll(ends), Some((cause, 1)));
-            assert_eq!(reports.poll(ends), None);
+            assert_eq!(poll(&mut reports, ends), Some((code, 1)));
+            assert_eq!(poll(&mut reports, ends), None);
         }
         assert_eq!(reports.deadline(), None);
     }

@@ -4,8 +4,9 @@ End-to-end encrypted 1:1 chat over IRC for WeeChat, meant to replace FiSH. For
 two people with one device each.
 
 **Not audited, and not usable yet.** So far there is a specification, a
-model of it, and a program that can create an identity, pin a peer and put received
-lines together again; there is no chat code. Do not rely on chut to protect anything.
+model of it, and a program that can create an identity, pin a peer and start an encrypted
+session. It cannot send chat or replace a session's keys yet, and there is no WeeChat
+script. Do not rely on chut to protect anything.
 
 Known gap: messages are encrypted against a future quantum computer, but
 identities are not. Someone who can forge Ed25519 signatures could impersonate
@@ -25,7 +26,7 @@ cargo build --locked --release
 | Command | What it does |
 |---|---|
 | `chut init` | Creates your identity, once, and prints its fingerprint: 64 hexadecimal digits for your peer to pin |
-| `chut helper` | Talks JSON lines with the WeeChat script, which will start it. So far it knows your identity and your peer's pin, and rebuilds received messages, but cannot read them |
+| `chut helper` | Talks JSON lines with the WeeChat script, which will start it |
 
 | Option | What it does |
 |---|---|
@@ -34,7 +35,34 @@ cargo build --locked --release
 | `--interval SECONDS` | `helper` only: then sends one line every so many seconds, 1 to 10 (default 2) |
 
 Use a smaller burst or a longer interval if your IRC server disconnects you for flooding.
-Nothing is sent yet, so for now the last two options have no effect.
+
+### Starting a session
+
+You and your peer each send the helper these commands, in any order:
+
+| Command | What it does |
+|---|---|
+| `{"type":"pin","fingerprint":"..."}` | Trusts your peer's fingerprint. Compare it over another channel first. Pinning another one deletes the session |
+| `{"type":"start"}` | Agrees to one new session. It begins when both of you have done this. An old session is kept until then |
+| `{"type":"status"}` | Shows the state: `none`, `waiting_for_offer`, `offered`, `welcoming` or `active` |
+
+- Your clocks may differ by up to 1 hour.
+- If your peer does not answer within 12 weeks, both of you must run start again.
+- If chut says that your peer's offer is older than one already answered, your peer runs
+  start again after 10 minutes. If that does not help, stop chut, delete `session.db`, and
+  both of you run start again.
+
+### Optional pre-shared key
+
+Both of you need the same file `psk` in the state directory before you run start. One of
+you makes it, and gives it to the other over a safe channel, not over IRC:
+
+```sh
+(umask 077 && openssl rand -hex 32 > ~/.local/state/chut/psk)
+```
+
+It must contain exactly 64 lowercase hexadecimal digits. A changed or removed file counts
+from the next start.
 
 The program is `target/release/chut`. Your identity and all chat state are in
 `$XDG_STATE_HOME/chut`, or `~/.local/state/chut`.
@@ -64,7 +92,7 @@ curl --fail --location --output tools/tla2tools.jar https://github.com/tlaplus/t
 
 | Command | What it does |
 |---|---|
-| `./check.sh` | Checks the Rust code, validates the specs and runs TLC on every configuration in `formal/`; offline; takes 6 to 7 minutes on 16 cores |
+| `./check.sh` | Checks the Rust code, validates the specs and runs TLC on every configuration in `formal/`; offline; takes about 10 minutes on 16 cores |
 | `cargo audit` | Checks the dependencies for known vulnerabilities; downloads the current advisories |
 | `./tests/check_test.sh` | Tests `check.sh` itself |
 

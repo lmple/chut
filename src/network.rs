@@ -1,13 +1,22 @@
 //! What the helper does with IRC: received lines become messages, and waiting messages
 //! become lines. It is given the time, and never reads a clock.
 
-use crate::error::Code;
+use crate::error::{Code, Failure};
 use crate::frame::{self, Rejected, Room};
 use crate::outbox::{Action, Outbox, Pace};
 use crate::protocol::Event;
 use crate::reassembly::{Damaged, Reassembly};
-use crate::reports::{Cause, Reports};
+use crate::reports::Reports;
 use std::time::Instant;
+
+/// What a line from the peer leads to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Received {
+    /// Something to tell the user.
+    Report(Event),
+    /// A message is complete. Nothing in it can be trusted yet.
+    Message(Vec<u8>),
+}
 
 /// Both directions of the connection to the peer.
 #[derive(Debug)]
@@ -47,26 +56,36 @@ impl Network {
     }
 
     /// Reads a line from the peer, or from anyone who pretends to be the peer.
-    pub fn receive(&mut self, text: &str, now: Instant) -> Option<Event> {
-        let cause = match frame::parse(text)? {
-            Err(Rejected::Version) => Cause::UnsupportedVersion,
-            Err(Rejected::Malformed) => Cause::BadFrame,
+    pub fn receive(&mut self, text: &str, now: Instant) -> Option<Received> {
+        const DAMAGED: (Code, &str) = (
+            Code::BadFrame,
+            "a damaged or invalid chut line arrived and was ignored",
+        );
+        let (code, reason) = match frame::parse(text)? {
+            Err(Rejected::Version) => (
+                Code::UnsupportedVersion,
+                "a line of another chut version arrived and was ignored. You and your peer \
+                 must use the same version",
+            ),
+            Err(Rejected::Malformed) => DAMAGED,
             Ok(frame) => match self.reassembly.add(frame, now)? {
-                Err(Damaged) => Cause::BadFrame,
-                Ok(_) => Cause::UnknownSession,
+                Err(Damaged) => DAMAGED,
+                Ok(message) => return Some(Received::Message(message)),
             },
         };
-        self.reports.add(cause, now).then(|| {
-            let message = format!("{} ({} bytes)", cause.text(), text.len());
-            Event::warning(cause.code(), message)
-        })
+        let failure = Failure::new(code, format!("{reason} ({} bytes)", text.len()));
+        self.refuse(failure, now).map(Received::Report)
+    }
+
+    /// Reports that something from the network was refused, but not too often.
+    pub fn refuse(&mut self, failure: Failure, now: Instant) -> Option<Event> {
+        self.reports.add(failure, now).map(Event::from)
     }
 
     /// The next thing to tell the script now. To be called until there is none.
     pub fn poll(&mut self, now: Instant) -> Option<Event> {
-        if let Some((cause, count)) = self.reports.poll(now) {
-            let message = format!("{count} more within a minute: {}", cause.text());
-            return Some(Event::warning(cause.code(), message));
+        if let Some(count) = self.reports.poll(now) {
+            return Some(count.into());
         }
         Some(match self.outbox.poll(now)? {
             Action::Send(text) => Event::SendLine { text },
@@ -114,8 +133,15 @@ mod tests {
     /// The codes of the reports that these lines cause at once.
     fn receive(network: &mut Network, lines: &[&str]) -> Vec<Code> {
         let now = Instant::now();
-        let events = lines.iter().filter_map(|line| network.receive(line, now));
+        let events = lines.iter().filter_map(|line| report(network, line, now));
         events.map(|event| code(&event)).collect()
+    }
+
+    fn report(network: &mut Network, line: &str, now: Instant) -> Option<Event> {
+        match network.receive(line, now)? {
+            Received::Report(event) => Some(event),
+            Received::Message(message) => panic!("{message:?}"),
+        }
     }
 
     fn lines(message: &[u8]) -> Vec<String> {
@@ -134,13 +160,14 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_message_belongs_to_no_session() {
+    fn the_last_line_completes_the_message() {
         let lines = lines(&[7; 1000]);
         assert_eq!(lines.len(), 4);
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         let mut network = network();
         assert_eq!(receive(&mut network, &lines[1..]), []);
-        assert_eq!(receive(&mut network, &lines[..1]), [Code::UnknownSession]);
+        let message = network.receive(lines[0], Instant::now());
+        assert_eq!(message, Some(Received::Message(vec![7; 1000])));
     }
 
     #[test]
@@ -159,10 +186,10 @@ mod tests {
     fn a_flood_gives_one_report_and_later_a_count_without_its_text() {
         let (mut network, start) = (network(), Instant::now());
         let line = "chut1:secretword";
-        let first = network.receive(line, start).unwrap();
+        let first = report(&mut network, line, start).unwrap();
         assert_eq!(code(&first), Code::BadFrame);
         for _ in 1..1000 {
-            assert_eq!(network.receive(line, start), None);
+            assert_eq!(report(&mut network, line, start), None);
         }
         let later = network.deadline().unwrap();
         assert_eq!(later, start + Duration::from_secs(60));

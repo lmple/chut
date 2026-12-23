@@ -2,11 +2,12 @@
 
 use crate::error::{Code, Failure};
 use crate::identity::{self, Fingerprint, Identity};
-use crate::network::Network;
+use crate::network::{Network, Received};
 use crate::outbox::Pace;
 use crate::panics;
 use crate::pin::{self, Role};
-use crate::protocol::{self, ChatStatus, Command, Event, Line, Lines, SessionState};
+use crate::protocol::{self, ChatStatus, Command, Event, Line, Lines};
+use crate::session::{Effect, Now, Session};
 use crate::state_dir::StateDir;
 use crate::store::{Store, StoreError};
 use std::io::{self, BufRead, Write};
@@ -14,80 +15,20 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
-use std::time::Instant;
-
-/// What the answers to commands depend on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct State {
-    own: Fingerprint,
-    peer: Option<Fingerprint>,
-}
-
-/// What a command leads to.
-#[derive(Debug, PartialEq, Eq)]
-enum Step {
-    /// Only reports something.
-    Report(Event),
-    /// Saves the pin, and only then reports it.
-    Pin(Fingerprint, Role),
-    /// Reads a line from IRC.
-    Receive(String),
-    /// Notes the state of IRC.
-    SetIrc {
-        connected: bool,
-        target: String,
-        prefix_len: Option<u16>,
-    },
-    /// Ends the helper.
-    Stop,
-}
-
-fn step(state: &State, command: Command) -> Step {
-    let refused = |message: &str| Step::Report(Event::warning(Code::Refused, message));
-    match command {
-        Command::Hello { .. } => Step::Report(Event::warning(
-            Code::BadCommand,
-            "the script sent hello twice",
-        )),
-        Command::Pin { fingerprint } => match Role::of(state.own, fingerprint) {
-            Some(role) => Step::Pin(fingerprint, role),
-            None => refused("this is your own fingerprint; pin your peer's"),
-        },
-        Command::Start {} if state.peer.is_none() => {
-            refused("pin your peer's fingerprint before you start a session")
-        }
-        Command::Start {} => refused("sessions are not implemented yet"),
-        Command::Rekey {} => refused("there is no session whose keys could be replaced"),
-        Command::IrcLine { text } => Step::Receive(text),
-        Command::SendChat { id, .. } => Step::Report(Event::ChatStatus {
-            id,
-            status: ChatStatus::Refused,
-            reason: "there is no session",
-        }),
-        Command::Status {} => Step::Report(Event::Session {
-            state: SessionState::None,
-            epoch: None,
-            chat_paused: false,
-        }),
-        Command::IrcState {
-            connected,
-            target,
-            prefix_len,
-        } => Step::SetIrc {
-            connected,
-            target,
-            prefix_len,
-        },
-        Command::Shutdown {} => Step::Stop,
-    }
-}
+use std::time::{Instant, SystemTime};
 
 /// The saved state, for as long as the helper runs.
 struct Opened {
     dir: StateDir,
+    own: Fingerprint,
+    role: Option<Role>,
     /// None if the file is missing.
-    store: Option<Store>,
-    state: State,
+    saved: Option<(Store, Session)>,
+}
+
+fn open_session(dir: &StateDir, store: &Store) -> Result<Session, Failure> {
+    let path = dir.path();
+    Session::open(path, store, Identity::load(path)?, pin::load(path)?)
 }
 
 fn open(path: &Path) -> Result<Opened, Failure> {
@@ -112,18 +53,22 @@ fn open(path: &Path) -> Result<Opened, Failure> {
     }
     let dir = StateDir::lock(path)?;
     let own = Identity::load(dir.path())?.fingerprint();
-    let peer = pin::load(dir.path())?;
-    if peer == Some(own) {
-        return Err(damaged(&"the pin is your own fingerprint"));
-    }
-    let store = match Store::open(dir.path()) {
+    let role = pin::load(dir.path())?
+        .map(|peer| Role::of(own, peer).ok_or_else(|| damaged(&"the pin is your own fingerprint")))
+        .transpose()?;
+    let saved = match Store::open(dir.path()) {
         Err(StoreError::Missing) => None,
-        result => Some(result.map_err(|error| damaged(&error))?),
+        result => {
+            let store = result.map_err(|error| damaged(&error))?;
+            let session = open_session(&dir, &store)?;
+            Some((store, session))
+        }
     };
     Ok(Opened {
         dir,
-        store,
-        state: State { own, peer },
+        own,
+        role,
+        saved,
     })
 }
 
@@ -156,34 +101,165 @@ fn not_saved(error: impl std::fmt::Display) -> Failure {
     )
 }
 
-/// Marks the helper as running, answers `hello`, and reports what happened before.
-fn begin(opened: Opened, output: &mut impl Write) -> Result<(StateDir, Store, State), Ended> {
-    let Opened { dir, store, state } = opened;
-    let hello = Event::Hello {
-        v: protocol::VERSION,
-        fingerprint: state.own,
-        role: state.peer.and_then(|peer| Role::of(state.own, peer)),
-    };
-    if let Some(mut store) = store {
-        let unclean = store.mark_running().map_err(not_saved)?;
-        emit(output, &hello)?;
-        if unclean {
-            let message = "chut was not stopped cleanly. The last messages may not have been \
-                           shown or sent";
-            emit(output, &Event::warning(Code::UncleanStop, message))?;
-        }
-        return Ok((dir, store, state));
+/// The present. Offers and Welcomes have dates, so without one nothing works.
+fn present(clock: &impl Fn() -> SystemTime) -> Result<Now, Failure> {
+    let since_1970 = clock().duration_since(SystemTime::UNIX_EPOCH);
+    let date = since_1970
+        .map_err(|_| Failure::new(Code::Internal, "the clock shows a year before 1970"))?
+        .as_secs();
+    Ok(Now {
+        date,
+        instant: Instant::now(),
+    })
+}
+
+/// Everything that a command or a message can change.
+struct Running {
+    /// Holds the lock.
+    _dir: StateDir,
+    store: Store,
+    session: Session,
+    network: Network,
+}
+
+impl Running {
+    /// Marks the helper as running, answers `hello`, reports what happened before,
+    /// and goes on with what is waiting.
+    fn begin(
+        opened: Opened,
+        network: Network,
+        now: Now,
+        output: &mut impl Write,
+    ) -> Result<Self, Ended> {
+        let Opened {
+            dir,
+            own,
+            role,
+            saved,
+        } = opened;
+        let hello = Event::Hello {
+            v: protocol::VERSION,
+            fingerprint: own,
+            role,
+        };
+        let (store, session) = if let Some((mut store, session)) = saved {
+            let unclean = store.mark_running().map_err(not_saved)?;
+            emit(output, &hello)?;
+            if unclean {
+                let message = "chut was not stopped cleanly. The last messages may not have been \
+                               shown or sent";
+                emit(output, &Event::warning(Code::UncleanStop, message))?;
+            }
+            (store, session)
+        } else {
+            emit(output, &hello)?;
+            let message = "the file with the session is missing, so there is no session. You and \
+                           your peer must both run start";
+            // Reported before the file is created again: after a crash in between it is
+            // reported twice, and never not at all.
+            emit(output, &Event::warning(Code::SessionLost, message))?;
+            Store::create(dir.path()).map_err(not_saved)?;
+            let mut store = Store::open(dir.path()).map_err(not_saved)?;
+            store.mark_running().map_err(not_saved)?;
+            let session = open_session(&dir, &store)?;
+            (store, session)
+        };
+        let mut running = Self {
+            _dir: dir,
+            store,
+            session,
+            network,
+        };
+        let waiting = running.session.resume(&mut running.store, now)?;
+        running.apply(waiting, now, output)?;
+        Ok(running)
     }
-    emit(output, &hello)?;
-    let message = "the file with the session is missing, so there is no session. You and your \
-                   peer must both run start";
-    // Reported before the file is created again: after a crash in between it is
-    // reported twice, and never not at all.
-    emit(output, &Event::warning(Code::SessionLost, message))?;
-    Store::create(dir.path()).map_err(not_saved)?;
-    let mut store = Store::open(dir.path()).map_err(not_saved)?;
-    store.mark_running().map_err(not_saved)?;
-    Ok((dir, store, state))
+
+    /// Does what follows from a change that is saved.
+    fn apply(
+        &mut self,
+        effects: Vec<Effect>,
+        now: Now,
+        output: &mut impl Write,
+    ) -> Result<(), Ended> {
+        for effect in effects {
+            let event = match effect {
+                Effect::Tell(event) => Some(event),
+                Effect::Refuse(failure) => self.network.refuse(failure, now.instant),
+                Effect::Repeat(message) => {
+                    self.network.outbox.set_control(message);
+                    None
+                }
+                Effect::Confirmed => {
+                    self.network.outbox.confirm();
+                    None
+                }
+                Effect::Once(message) => {
+                    self.network.outbox.send(message);
+                    None
+                }
+            };
+            if let Some(event) = event {
+                emit(output, &event)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends and reports everything that is due.
+    fn poll(&mut self, now: Now, output: &mut impl Write) -> Result<(), Ended> {
+        // First, because something that is too old must not be sent any more.
+        let expired = self.session.expire(&mut self.store, now)?;
+        self.apply(expired, now, output)?;
+        while let Some(event) = self.network.poll(now.instant) {
+            emit(output, &event)?;
+        }
+        Ok(())
+    }
+
+    /// Carries out a command. Returns whether the helper goes on.
+    fn handle(
+        &mut self,
+        command: Command,
+        now: Now,
+        output: &mut impl Write,
+    ) -> Result<bool, Ended> {
+        let store = &mut self.store;
+        let effects = match command {
+            Command::Pin { fingerprint } => self.session.pin(store, fingerprint)?,
+            Command::Start {} => self.session.start(store, now)?,
+            Command::Status {} => vec![Effect::Tell(self.session.status(store)?)],
+            Command::IrcLine { text } => match self.network.receive(&text, now.instant) {
+                None => Vec::new(),
+                Some(Received::Report(event)) => vec![Effect::Tell(event)],
+                Some(Received::Message(message)) => self.session.receive(store, &message, now)?,
+            },
+            Command::IrcState {
+                connected,
+                target,
+                prefix_len,
+            } => {
+                let event = self.network.set_irc(connected, &target, prefix_len);
+                event.map(Effect::Tell).into_iter().collect()
+            }
+            Command::Hello { .. } => vec![Effect::Tell(Event::warning(
+                Code::BadCommand,
+                "the script sent hello twice",
+            ))],
+            Command::Rekey {} => vec![Effect::Tell(Event::warning(
+                Code::Refused,
+                "replacing the keys of a session is not implemented yet",
+            ))],
+            Command::SendChat { id, .. } => vec![Effect::Tell(Event::ChatStatus {
+                id,
+                status: ChatStatus::Refused,
+                reason: "chat is not implemented yet",
+            })],
+            Command::Shutdown {} => return Ok(false),
+        };
+        self.apply(effects, now, output)?;
+        Ok(true)
+    }
 }
 
 /// What the helper waits for.
@@ -252,7 +328,8 @@ fn panicked() -> Failure {
 
 fn talk(
     path: &Path,
-    mut network: Network,
+    network: Network,
+    clock: &impl Fn() -> SystemTime,
     input: impl BufRead + Send + 'static,
     output: &mut impl Write,
 ) -> Result<(), Ended> {
@@ -261,43 +338,26 @@ fn talk(
         return Ok(());
     };
     protocol::parse_hello(&first)?;
-    let (dir, mut store, mut state) = begin(open(path)?, output)?;
+    let opened = open(path)?;
+    let mut running = Running::begin(opened, network, present(clock)?, output)?;
     loop {
-        while let Some(event) = network.poll(Instant::now()) {
-            emit(output, &event)?;
-        }
-        let line = match reader.next(network.deadline())? {
+        running.poll(present(clock)?, output)?;
+        let line = match reader.next(running.network.deadline())? {
             Input::Line(line) => line,
             Input::Deadline => continue,
             Input::End | Input::Failed(_) => break,
         };
-        let step = match protocol::parse(&line) {
-            Ok(command) => step(&state, command),
-            Err(Failure { code, message }) => Step::Report(Event::warning(code, message)),
-        };
-        let event = match step {
-            Step::Report(event) => Some(event),
-            Step::Pin(fingerprint, role) => {
-                if state.peer != Some(fingerprint) {
-                    pin::save(dir.path(), fingerprint).map_err(not_saved)?;
-                    state.peer = Some(fingerprint);
+        match protocol::parse(&line) {
+            Ok(command) => {
+                if !running.handle(command, present(clock)?, output)? {
+                    break;
                 }
-                Some(Event::Pinned { fingerprint, role })
             }
-            Step::Receive(text) => network.receive(&text, Instant::now()),
-            Step::SetIrc {
-                connected,
-                target,
-                prefix_len,
-            } => network.set_irc(connected, &target, prefix_len),
-            Step::Stop => break,
-        };
-        if let Some(event) = event {
-            emit(output, &event)?;
+            Err(failure) => emit(output, &failure.into())?,
         }
     }
     // Every other way out leaves the mark, so that the next start reports it.
-    store.mark_stopped().map_err(not_saved)?;
+    running.store.mark_stopped().map_err(not_saved)?;
     Ok(())
 }
 
@@ -309,18 +369,21 @@ pub fn run(
     input: impl BufRead + Send + 'static,
     output: impl Write,
 ) -> Result<(), Failure> {
-    run_with(path, Network::new(pace), input, output)
+    run_with(path, Network::new(pace), SystemTime::now, input, output)
 }
 
 fn run_with(
     path: &Path,
     network: Network,
+    clock: impl Fn() -> SystemTime,
     input: impl BufRead + Send + 'static,
     mut output: impl Write,
 ) -> Result<(), Failure> {
     // No state in memory is used after a panic: the helper only reports it and exits.
-    let result = panic::catch_unwind(AssertUnwindSafe(|| talk(path, network, input, &mut output)))
-        .unwrap_or_else(|_| Err(panicked().into()));
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        talk(path, network, &clock, input, &mut output)
+    }))
+    .unwrap_or_else(|_| Err(panicked().into()));
     match result {
         Ok(()) => Ok(()),
         Err(Ended::Disconnected(error)) => {
@@ -345,6 +408,9 @@ mod tests {
     use super::*;
     use crate::crash::testing::{child_dir, child_finishes, child_output};
     use crate::init::init;
+    use crate::mls::VALID_FOR;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     const LOWEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -372,6 +438,13 @@ mod tests {
         let input = "{\"type\":\"hello\",\"v\":1}\n".as_bytes();
         let failure = run(&path, Pace::default(), input, &mut output).unwrap_err();
         assert_eq!(failure.code, Code::StateDamaged);
+
+        // Without a session file, too, and none is created.
+        let session = path.join(crate::store::FILE);
+        std::fs::remove_file(&session).unwrap();
+        let failure = run(&path, Pace::default(), input, &mut output).unwrap_err();
+        assert_eq!(failure.code, Code::StateDamaged);
+        assert!(!session.exists());
     }
 
     /// Input that panics with a text that must not be shown.
@@ -460,7 +533,8 @@ mod tests {
         let input = io::Read::chain(commands.as_bytes(), EndsLater(receiver));
         let mut output = Output(Vec::new(), sender);
         let start = Instant::now();
-        run_with(&path, network, io::BufReader::new(input), &mut output).unwrap();
+        let input = io::BufReader::new(input);
+        run_with(&path, network, SystemTime::now, input, &mut output).unwrap();
         let took = start.elapsed();
         assert!((1..10).contains(&took.as_secs()), "{took:?}");
         let lines = sent(&output.0);
@@ -469,6 +543,109 @@ mod tests {
             assert!(line.starts_with(r#"{"type":"send_line","text":"chut1:"#));
             assert!(line.contains(&format!(":{index}:4:")), "{line}");
         }
+    }
+
+    const T: u64 = 2_000_000_000;
+
+    fn at(date: u64) -> impl Fn() -> SystemTime {
+        move || SystemTime::UNIX_EPOCH + Duration::from_secs(date)
+    }
+
+    fn events_at(path: &Path, date: u64, commands: &[&str]) -> Vec<String> {
+        let input = commands.join("\n") + "\n";
+        let mut output = Vec::new();
+        let input = io::Cursor::new(input.into_bytes());
+        run_with(
+            path,
+            Network::new(Pace::default()),
+            at(date),
+            input,
+            &mut output,
+        )
+        .unwrap();
+        output.lines().map(Result::unwrap).collect()
+    }
+
+    const HELLO: &str = r#"{"type":"hello","v":1}"#;
+    const START: &str = r#"{"type":"start"}"#;
+    const CONNECTED: &str =
+        r#"{"type":"irc_state","connected":true,"target":"peer","prefix_len":null}"#;
+
+    /// A state directory of role B.
+    fn role_b() -> (tempfile::TempDir, std::path::PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state");
+        init(&path).unwrap();
+        events(&path, &pin(LOWEST));
+        (root, path)
+    }
+
+    #[test]
+    fn an_offer_that_expired_while_the_helper_was_stopped_is_not_sent() {
+        let (_root, path) = role_b();
+        events_at(&path, T, &[HELLO, START]);
+        let in_time = events_at(&path, T + VALID_FOR - 1, &[HELLO, CONNECTED]);
+        assert!(in_time.iter().any(|event| event.contains("send_line")));
+
+        let events = events_at(&path, T + VALID_FOR, &[HELLO, CONNECTED]);
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(events[1].contains(r#""code":"expired""#), "{events:?}");
+        assert!(events[2].contains(r#""state":"none""#), "{events:?}");
+    }
+
+    /// Input that waits for a line to be sent, moves the clock, and ends.
+    struct MovesClock(Receiver<()>, Arc<AtomicU64>);
+
+    impl io::Read for MovesClock {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            if self.1.load(Ordering::SeqCst) == T {
+                self.0.recv_timeout(Duration::from_secs(10)).unwrap();
+                self.1.store(T + VALID_FOR, Ordering::SeqCst);
+                // Long enough for the next line, which must not be sent.
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn an_offer_that_expires_while_the_helper_runs_is_not_sent_any_more() {
+        let (_root, path) = role_b();
+        let clock = Arc::new(AtomicU64::new(T));
+        let (sender, receiver) = mpsc::channel();
+        let commands = [HELLO, CONNECTED, START, ""].join("\n");
+        let input = io::Read::chain(
+            io::Cursor::new(commands),
+            MovesClock(receiver, Arc::clone(&clock)),
+        );
+        let mut output = Output(Vec::new(), sender);
+        let network = Network::new(Pace::new(2, 1).unwrap());
+        let clock = move || at(clock.load(Ordering::SeqCst))();
+        run_with(
+            &path,
+            network,
+            clock,
+            io::BufReader::new(input),
+            &mut output,
+        )
+        .unwrap();
+
+        let events: Vec<String> = output.0.lines().map(Result::unwrap).collect();
+        assert_eq!(sent(&output.0).len(), 2);
+        let end = &events[events.len() - 2..];
+        assert!(end[0].contains(r#""code":"expired""#), "{events:?}");
+        assert!(end[1].contains(r#""state":"none""#), "{events:?}");
+    }
+
+    #[test]
+    fn a_clock_before_1970_ends_the_helper() {
+        let (_root, path) = role_b();
+        let clock = || SystemTime::UNIX_EPOCH - Duration::from_secs(1);
+        let input = io::Cursor::new(format!("{HELLO}\n"));
+        let network = Network::new(Pace::default());
+        let failure = run_with(&path, network, clock, input, Vec::new()).unwrap_err();
+        assert_eq!(failure.code, Code::Internal);
+        assert!(failure.message.contains("1970"), "{failure}");
     }
 
     #[test]

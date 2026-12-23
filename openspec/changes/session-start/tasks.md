@@ -33,10 +33,10 @@ removed once to see that a test fails.
 
 ## 5. Helper
 
-- [ ] 5.1 Connect the rules with commands, events, outbox and reports (API-4, API-5, ERR-2, ERR-5); verify the events of a complete start, and that nothing is sent if saving fails
-- [ ] 5.2 Resume after a restart (API-10, WIRE-9); verify that the same bytes are sent again and that the start command stays open
-- [ ] 5.3 Verify that `--burst` and `--interval` reach the outbox
-- [ ] 5.4 Update the README: `start`, the file `psk`, the date limits, and what still does not work
+- [x] 5.1 Connect the rules with commands, events, outbox and reports (API-4, API-5, ERR-2, ERR-5); verify the events of a complete start, and that nothing is sent if saving fails
+- [x] 5.2 Resume after a restart (API-10, WIRE-9); verify that the same bytes are sent again and that the start command stays open
+- [x] 5.3 Verify that `--burst` and `--interval` reach the outbox
+- [x] 5.4 Update the README: `start`, the file `psk`, the date limits, and what still does not work
 
 ## 6. Both sides together
 

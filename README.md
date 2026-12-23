@@ -61,6 +61,7 @@ curl --fail --location --output tools/tla2tools.jar https://github.com/tlaplus/t
 | `cargo audit` | Checks the dependencies for known vulnerabilities; downloads the current advisories |
 | `./tests/check_test.sh` | Tests `check.sh` itself |
 
-The specification is in `openspec/specs/`, and the design behind it in
-`openspec/changes/archive/2026-12-23-session-protocol/design.md`. What the model checks,
-its bounds and what remains unproven are in `formal/README.md`.
+The specification is in `openspec/specs/`. The designs behind it are in
+`openspec/changes/archive/`: `2026-12-23-session-protocol/design.md` for the protocol and
+`2026-12-23-helper-foundation/design.md` for the helper. What the model checks, its
+bounds and what remains unproven are in `formal/README.md`.

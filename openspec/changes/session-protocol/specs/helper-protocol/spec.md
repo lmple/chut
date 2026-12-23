@@ -1,0 +1,84 @@
+## Purpose
+
+Defines the versioned JSON lines between the WeeChat script and the helper, so
+that the script stays thin and never handles keys, framing or session state.
+
+## ADDED Requirements
+
+### Requirement: API-1 JSON lines
+Each message SHALL be one JSON object in UTF-8 on one line of at most 65536 bytes, sent on the helper's stdin (commands) or stdout (events), with a string field `type`. The helper MUST write nothing else to stdout. Supports INV-1, INV-5.
+
+#### Scenario: Line too long
+- **WHEN** the script sends a line of more than 65536 bytes
+- **THEN** the helper discards it without buffering all of it and reports `bad_command`
+
+### Requirement: API-2 Version check
+The script SHALL first send `hello` with `v`: 1, and the helper SHALL answer with its own `hello`, containing `v`, its identity fingerprint, and its role if a peer is pinned. On a different version the helper MUST report `version_mismatch` and exit without touching the session. Supports INV-2.
+
+#### Scenario: Command before hello
+- **WHEN** the first line is not `hello`
+- **THEN** the helper reports `bad_command` and exits
+
+#### Scenario: Newer script
+- **WHEN** the script sends `hello` with `v`: 2
+- **THEN** the helper reports `version_mismatch` and exits
+
+### Requirement: API-3 Commands
+The helper SHALL accept these commands: `hello`, `irc_state` (connected, target, prefix_len), `irc_line` (text), `pin` (fingerprint), `start`, `rekey`, `send_chat` (id, text), `status` and `shutdown`. An unknown command, or an unknown, missing or mistyped field, MUST be refused with `bad_command` and have no other effect. Supports INV-2.
+
+#### Scenario: Mistyped field
+- **WHEN** the script sends `pin` without a fingerprint
+- **THEN** the helper reports `bad_command` and the pin is unchanged
+
+### Requirement: API-4 Events
+The helper SHALL emit only these events: `hello`, `send_line` (text), `chat` (seq, text, late), `chat_status` (id, status, reason), `gap` (count), `offer` (fingerprint), `session` (state, epoch, chat_paused), `updated` (epoch) and `error` (code, message, fatal). `session` MUST be emitted on every change of its fields and in answer to `status`. Supports INV-2.
+
+#### Scenario: Status
+- **WHEN** the script sends `status`
+- **THEN** the helper answers with one `session` event and changes nothing
+
+#### Scenario: Offer received
+- **WHEN** a valid offer from the pinned peer is waiting for the user
+- **THEN** the helper emits `offer` once for that offer
+
+### Requirement: API-5 Session states
+The `state` of a `session` event SHALL be one of `none`, `waiting_for_offer` (A has started), `offered` (B has started), `welcoming` (A awaits confirmation), `active` or `updating`. `chat_paused` MUST be true whenever chat would be queued rather than sent. Supports INV-1.
+
+#### Scenario: Update in progress
+- **WHEN** B has proposed an update
+- **THEN** the state is `updating` and `chat_paused` is true
+
+### Requirement: API-6 Only frames reach IRC
+`send_line` SHALL be the only event whose text is meant for IRC, and its text MUST always be a valid frame. No other event, and no error, may be sent to IRC. Supports INV-1.
+
+#### Scenario: Chat without a session
+- **WHEN** the script sends `send_chat` and there is no session
+- **THEN** the helper answers with `chat_status` `refused` and emits no `send_line`
+
+### Requirement: API-7 Chat status
+Each `send_chat` SHALL be answered with `chat_status` for its id: `queued` if it has to wait, `sent` when its last line has been handed over, or `refused` with a reason. `sent` MUST NOT be described as delivered. If the helper exits, the script SHALL report every id that is neither sent nor refused as possibly not sent. Supports INV-1.
+
+#### Scenario: Helper crashes with queued chat
+- **WHEN** the helper exits while two messages are queued
+- **THEN** the script reports both as possibly not sent and does not send them itself
+
+### Requirement: API-8 No secrets on the interface
+Private keys, the PSK and session state SHALL never appear in any command, event, argument or environment variable. The PSK MUST be read from a file with mode 0600. Chat text appears only in `send_chat` and `chat`. Supports INV-6.
+
+#### Scenario: PSK file readable by others
+- **WHEN** the PSK file has mode 0644
+- **THEN** the helper reports `state_exposed` and exits
+
+### Requirement: API-9 One helper per state directory
+The helper SHALL hold an exclusive lock on its state directory while it runs. A second helper on the same directory MUST report `state_locked` and exit without reading or changing the state. Supports INV-3.
+
+#### Scenario: WeeChat started twice
+- **WHEN** a second helper starts on a directory already in use
+- **THEN** it exits with `state_locked` and the first one is unaffected
+
+### Requirement: API-10 Stopping
+On `shutdown` or end of input, the helper SHALL stop sending, release its lock and exit. Unconfirmed control messages MUST stay saved for the next start. Supports INV-3.
+
+#### Scenario: WeeChat closes during an update
+- **WHEN** stdin closes while a commit is unconfirmed
+- **THEN** the helper exits, and after the next start and connection it resends that commit

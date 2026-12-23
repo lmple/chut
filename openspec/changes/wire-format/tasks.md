@@ -6,9 +6,9 @@ removed once to see that a test fails.
 
 ## 1. Frames
 
-- [ ] 1.1 Add `base64ct` and `proptest` as in D9; verify that only the four expected crates are new in `Cargo.lock`, that `cargo tree` shows no `proptest` in the program, and that the user's `cargo audit` finds nothing new
-- [ ] 1.2 Parse frames (WIRE-1, WIRE-7); verify every scenario, random text, and valid frames with one changed, missing or added character
-- [ ] 1.3 Split messages for a prefix and target (WIRE-2, WIRE-3, WIRE-4); verify with random sizes that no line exceeds 512 bytes, at most 3 characters of a full line stay unused, more than 64 frames are refused, and less than 64 payload characters are refused
+- [x] 1.1 Add `base64ct` and `proptest` as in D9; verify that only the four expected crates are new in `Cargo.lock`, that `cargo tree` shows no `proptest` in the program, and that the user's `cargo audit` finds nothing new
+- [x] 1.2 Parse frames (WIRE-1, WIRE-7); verify every scenario, random text, and valid frames with one changed, missing or added character
+- [x] 1.3 Split messages for a prefix and target (WIRE-2, WIRE-3, WIRE-4); verify with random sizes that no line exceeds 512 bytes, at most 3 characters of a full line stay unused, more than 64 frames are refused, and less than 64 payload characters are refused
 
 ## 2. Reassembly
 

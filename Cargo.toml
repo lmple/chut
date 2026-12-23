@@ -7,6 +7,7 @@ description = "End-to-end encrypted 1:1 chat over IRC for WeeChat (unaudited)"
 publish = false
 
 [dependencies]
+base64ct = { version = "=1.8.3", features = ["alloc"] }
 ed25519-dalek = "=3.0.0"
 getrandom = "=0.4.4"
 # openmls_sqlite_storage needs 0.41, and both must share one connection.
@@ -21,6 +22,7 @@ openmls = { version = "=0.10.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_basic_credential = "=0.7.0"
 openmls_libcrux_crypto = { version = "=0.5.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_sqlite_storage = "=0.4.0"
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 rusqlite = { version = "=0.41.1", features = ["bundled", "hooks"] }
 tempfile = "=3.27.0"
 

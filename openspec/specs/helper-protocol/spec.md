@@ -26,11 +26,19 @@ The script SHALL first send `hello` with `v`: 1, and the helper SHALL answer wit
 - **THEN** the helper reports `version_mismatch` and exits
 
 ### Requirement: API-3 Commands
-The helper SHALL accept these commands: `hello`, `irc_state` (connected, target, prefix_len), `irc_line` (text), `pin` (fingerprint), `start`, `rekey`, `send_chat` (id, text), `status` and `shutdown`. An unknown command, or an unknown, missing or mistyped field, MUST be refused with `bad_command` and have no other effect. Supports INV-2.
+The helper SHALL accept these commands: `hello`, `irc_state` (connected, target, prefix_len, which is null if unknown), `irc_line` (text), `pin` (fingerprint), `start`, `rekey`, `send_chat` (id, text), `status` and `shutdown`. An unknown command, or an unknown, missing or mistyped field, MUST be refused with `bad_command` and have no other effect. Supports INV-2.
 
 #### Scenario: Mistyped field
 - **WHEN** the script sends `pin` without a fingerprint
 - **THEN** the helper reports `bad_command` and the pin is unchanged
+
+#### Scenario: Prefix not known yet
+- **WHEN** the script sends `irc_state` with `prefix_len` null
+- **THEN** the helper accepts it and assumes the longest prefix
+
+#### Scenario: Prefix left out
+- **WHEN** the script sends `irc_state` without `prefix_len`
+- **THEN** the helper reports `bad_command`
 
 ### Requirement: API-4 Events
 The helper SHALL emit only these events: `hello`, `send_line` (text), `chat` (seq, text, late), `chat_status` (id, status, reason), `gap` (count), `offer` (fingerprint), `session` (state, epoch, chat_paused), `pinned` (fingerprint, role), `updated` (epoch) and `error` (code, message, fatal). `session` MUST be emitted on every change of its fields and in answer to `status`. Supports INV-2.

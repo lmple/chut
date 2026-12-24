@@ -32,10 +32,10 @@ removed once to see that a test fails.
 
 ## 5. Both sides together
 
-- [ ] 5.1 Chat in both directions over random networks, with starts and crashes in between; verify that nothing is shown twice or changed, that shown and missing messages add up, and that every status is final
-- [ ] 5.2 Kill either helper at every write while it sends and receives chat; verify that nothing is sent before it is saved, that no key is used twice, and that nothing is shown twice
-- [ ] 5.3 Search everything printed for keys and for chat outside `chat`, and the state directory for chat; verify that nothing appears
-- [ ] 5.4 Verify `./check.sh` in a clean copy with only the jar and the fetched crates added, and that every row of D10 has a passing test
+- [x] 5.1 Chat in both directions over random networks, with starts and crashes in between; verify that nothing is shown twice or changed, that shown and missing messages add up, and that every status is final
+- [x] 5.2 Kill either helper at every write while it sends and receives chat; verify that nothing is sent before it is saved, that no key is used twice, and that nothing is shown twice
+- [x] 5.3 Search everything printed for keys and for chat outside `chat`, and the state directory for chat; verify that nothing appears
+- [x] 5.4 Verify `./check.sh` in a clean copy with only the jar and the fetched crates added, and that every row of D10 has a passing test
 
 ## Workflow follow-up
 

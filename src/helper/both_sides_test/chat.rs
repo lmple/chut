@@ -3,6 +3,8 @@
 use super::*;
 use crate::mls::VALID_FOR;
 
+mod faults;
+
 /// A length of text that needs 12 lines.
 const TWELVE_LINES: usize = 2900;
 /// The number of lines of an offer.

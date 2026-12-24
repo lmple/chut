@@ -238,8 +238,35 @@ fn sent(printed: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// All that is printed, without the chat that the user is meant to see.
+fn without_chat(printed: &[u8]) -> Vec<u8> {
+    printed
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter(|line| {
+            let event = serde_json::from_slice::<Value>(line);
+            !event.is_ok_and(|event| event["type"] == "chat")
+        })
+        .flatten()
+        .copied()
+        .collect()
+}
+
+/// Everything in the files of the directory, in pieces that overlap by more than a form of
+/// a part. Most of them are the same each time, and have to be searched only once.
+fn pieces(state: &Path) -> Vec<Vec<u8>> {
+    let pieces = |bytes: Vec<u8>| -> Vec<Vec<u8>> {
+        let starts = (0..bytes.len()).step_by(4096);
+        let piece = |start: usize| bytes[start..bytes.len().min(start + 4096 + 64)].to_vec();
+        starts.map(piece).collect()
+    };
+    fs::read_dir(state)
+        .unwrap()
+        .flat_map(|entry| pieces(fs::read(entry.unwrap().path()).unwrap()))
+        .collect()
+}
+
 #[test]
-fn no_key_of_a_session_is_printed() {
+fn no_key_and_no_chat_of_a_session_is_printed_or_kept() {
     const CONNECTED: &str =
         r#"{"type":"irc_state","connected":true,"target":"peer","prefix_len":null}"#;
     const START: &str = r#"{"type":"start"}"#;
@@ -260,6 +287,9 @@ fn no_key_of_a_session_is_printed() {
     // Not words, which could be in a message for the user.
     let psk: Vec<u8> = (0..32).map(|i| 11 + 7 * i).collect();
     let digits: String = psk.iter().map(|byte| format!("{byte:02x}")).collect();
+    // Neither of them has a part that is in anything else. The first needs many lines.
+    let long: String = (0..300).map(|i| format!("{:x}~", i * 7919)).collect();
+    let texts = [long.as_str(), "zebra~quilt~4711"];
     let set_psk = |state: &Path, digits: &str| {
         let path = state.join("psk");
         fs::write(&path, digits).unwrap();
@@ -273,6 +303,7 @@ fn no_key_of_a_session_is_printed() {
         secrets.push(fs::read(state.join("identity")).unwrap()[16..48].to_vec());
     }
 
+    let mut kept = HashSet::new();
     // Each turn is a helper that gets these commands and lines, and ends.
     let mut turn = |side: usize, commands: &[&str], lines: &[String]| {
         let lines = lines
@@ -288,6 +319,7 @@ fn no_key_of_a_session_is_printed() {
         let printed = printed_with(&["helper", "--burst", "20"], &states[side], &input);
         all.extend(&printed);
         secrets.extend(stored(&states[side], is_secret));
+        kept.extend(pieces(&states[side]));
         printed
     };
     let offer = sent(&turn(1, &[START], &[]));
@@ -298,6 +330,26 @@ fn no_key_of_a_session_is_printed() {
     let last = turn(0, &[], std::slice::from_ref(&ack));
     for printed in [&answer, &last] {
         assert!(String::from_utf8_lossy(printed).contains(r#""state":"active""#));
+    }
+
+    // Chat in both directions, also some that is never sent, refused, and changed on its way.
+    let chat = |id: u64, text: &str| json!({"type": "send_chat", "id": id, "text": text});
+    let chat = texts.map(|text| chat(1, text).to_string());
+    let too_long = json!({"type": "send_chat", "id": 2, "text": long.repeat(4)}).to_string();
+    let disconnected = CONNECTED.replace("true", "false");
+    for (from, to) in [(0, 1), (1, 0)] {
+        for (command, text) in chat.iter().zip(texts) {
+            turn(from, &[&disconnected, command, &too_long], &[]);
+            let lines = sent(&turn(from, &[command, &too_long], &[]));
+            let mut damaged = lines.clone();
+            damaged[0].replace_range(200..204, "AAAA");
+            assert_ne!(damaged, lines);
+            turn(to, &[], &damaged);
+            let shown = turn(to, &[], &lines);
+            assert!(leaks(&shown, &[text.into()]), "the chat is not shown");
+            // The second time it is a replay.
+            assert!(!leaks(&turn(to, &[], &lines), &[text.into()]));
+        }
     }
 
     // What is refused, with a session on both sides.
@@ -331,4 +383,12 @@ fn no_key_of_a_session_is_printed() {
         assert!(!leaks(&all, &[secret]), "a secret is printed");
     }
     assert!(!text.contains(&digits[..18]) && !text.contains(&other[..18]));
+
+    // The search does find chat where it belongs.
+    let chat = texts.map(|text| text.as_bytes().to_vec());
+    assert!(leaks(&all, &chat));
+    assert!(!leaks(&without_chat(&all), &chat), "chat is printed");
+    let kept: Vec<u8> = kept.into_iter().flatten().collect();
+    println!("{} bytes in files", kept.len());
+    assert!(!leaks(&kept, &chat), "chat is in a file");
 }

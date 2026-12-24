@@ -191,6 +191,11 @@ const NONE: Faults = Faults {
     crashes: 0,
 };
 
+/// Put between the events of a side when its helper is stopped without warning.
+const CRASHED: &str = "crashed";
+/// Put before the events of the command that installs another session.
+const INSTALLED: &str = "installed";
+
 /// Both helpers, and the network between them.
 struct World {
     pace: Pace,
@@ -278,10 +283,15 @@ impl World {
 
     fn say(&mut self, side: usize, command: &str) {
         let now = self.now();
+        let old = self.sides[side].current();
         let Side {
             running, output, ..
         } = &mut self.sides[side];
         say(running, command, now, output);
+        if self.sides[side].current() != old {
+            // Chat of the message that installs a session is already of the new one.
+            self.sides[side].events.push(json!({"type": INSTALLED}));
+        }
         self.collect(side);
     }
 
@@ -296,7 +306,8 @@ impl World {
         // This gives the lock back, and saves nothing.
         drop(running);
         let mut new = Side::run(path, self.pace, now);
-        new.events.splice(0..0, events);
+        let crashed = std::iter::once(json!({"type": CRASHED}));
+        new.events.splice(0..0, events.into_iter().chain(crashed));
         self.sides.insert(side, new);
         self.collect(side);
         self.say(side, &connected());
@@ -304,6 +315,7 @@ impl World {
 
     /// Goes on until nothing is coming and neither helper waits for anything.
     fn settle(&mut self) {
+        let end = self.time + PATIENCE;
         loop {
             for side in [A, B] {
                 let now = self.now();
@@ -323,7 +335,7 @@ impl World {
                 return;
             };
             self.time = self.time.max(next);
-            assert!(self.time < PATIENCE, "still {:?}", self.states());
+            assert!(self.time < end, "still {:?}", self.states());
             while let Some(i) = self.coming.iter().position(|(time, ..)| *time <= self.time) {
                 let (_, side, command) = self.coming.remove(i);
                 self.say(side, &command);

@@ -109,7 +109,7 @@ Init ==
   /\ clock = 0
   /\ count = [gid |-> 0, update |-> 0, commit |-> 0, chat |-> 0, rekey |-> 0,
               reacked |-> 0, crash |-> 0, lossA |-> 0, lossB |-> 0, cut |-> 0,
-              expire |-> 0, redoA |-> 0, redoB |-> 0, back |-> 0]
+              expire |-> 0, redoA |-> 0, redoB |-> 0, back |-> NoMsg]
 
 SameEpoch(s, t) == s.gid = t.gid /\ s.hist = t.hist
 
@@ -278,15 +278,17 @@ Lose(p) ==
   /\ UNCHANGED <<net, asked, installs, shown, clock>>
 
 \* p's waiting offer or Welcome is too old. It may expire at any time, because the
-\* model does not know dates. count.back remembers the update B took up again. If no
-\* session is left, nothing would ever send the queued chat, so it is refused.
+\* model does not know dates. count.back remembers the update or commit that p took up
+\* again, if it had never been sent. If no session is left, nothing would ever send the
+\* queued chat, so it is refused.
 Expire(p) ==
   /\ RepairsLeft
   /\ mem[p].out.type \in {"offer", "welcome"}
   /\ Save(p, [mem[p] EXCEPT !.starting = FALSE, !.again = (p = "A"), !.offer = 0, !.next = NoSession,
                             !.out = mem[p].held, !.held = NoMsg])
   /\ count' = [count EXCEPT !.expire = @ + 1,
-                            !.back = IF p = "B" THEN mem[p].held.n ELSE @]
+                            !.back = IF mem[p].held \in net THEN @
+                                     ELSE mem[p].held]
   /\ queue' = IF mem[p].cur = NoSession /\ Bug # "queue kept"
               THEN [queue EXCEPT ![p] = <<>>] ELSE queue
   /\ UNCHANGED <<unsent, net, asked, installs, shown, clock>>
@@ -376,7 +378,8 @@ ReceiveApp(p, m) ==
       past == Len(c.hist) > 0 /\ m.hist = PastHist(c)
       c2 == IF now THEN [c EXCEPT !.rcvd = @ \cup {m.n}]
                    ELSE [c EXCEPT !.rcvdPast = @ \cup {m.n}]
-      done == confirms \/ (now /\ s.out.type = "commit")
+      done == \/ confirms
+              \/ (now \/ Bug = "old chat confirms") /\ s.out.type = "commit"
   IN
   /\ m.type = "app"
   /\ c # NoSession /\ m.gid = c.gid /\ (now \/ past)
@@ -595,7 +598,12 @@ NeverAfterRedoB ==
 
 \* B's update was set aside by a start command that expired, and then succeeded.
 NeverUpdatedAfterExpiry ==
-  ~(InSync /\ count.back # 0 /\ \E c \in net :
-      /\ c.type = "commit" /\ c.ref = count.back
+  ~(InSync /\ count.back.type = "update" /\ \E c \in net :
+      /\ c.type = "commit" /\ c.ref = count.back.n
       /\ \E i \in DOMAIN mem["B"].cur.hist : mem["B"].cur.hist[i] = c.n)
+
+\* The same for a commit of A, which A had applied but not sent when its user ran start.
+NeverCommittedAfterExpiry ==
+  ~(InSync /\ count.back.type = "commit" /\ \E i \in DOMAIN mem["B"].cur.hist :
+      mem["B"].cur.hist[i] = count.back.n)
 ====

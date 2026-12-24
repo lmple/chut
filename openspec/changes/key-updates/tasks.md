@@ -6,8 +6,8 @@ removed once to see that a test fails.
 
 ## 1. Model
 
-- [ ] 1.1 Add the defect in which late chat confirms a commit, and the reachability check of a commit that was set aside (D9); verify that TLC finds the violation and reaches the state
-- [ ] 1.2 Add `SessionUpdates.cfg` and `SessionUpdatesCrash.cfg` with three updates in one session (D9); verify that every property holds, and update `formal/README.md` with bounds, state counts and what remains unproven
+- [x] 1.1 Add the defect in which late chat confirms a commit, and the reachability check of a commit that was set aside (D9); verify that TLC finds the violation and reaches the state
+- [x] 1.2 Add `SessionUpdates.cfg` and `SessionUpdatesCrash.cfg` with three updates in one session (D9); verify that every property holds, and update `formal/README.md` with bounds, state counts and what remains unproven
 
 ## 2. MLS and database
 

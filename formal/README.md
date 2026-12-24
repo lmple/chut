@@ -7,7 +7,8 @@ it is built this way, is in D9 to D11 of
 `openspec/changes/archive/2026-12-23-session-protocol/design.md`. Expiry and the repeated
 start command are in D9 and D11 of
 `openspec/changes/archive/2026-12-23-session-start/design.md`, and the chat queue in D9 of
-`openspec/changes/archive/2026-12-24-chat/design.md`.
+`openspec/changes/archive/2026-12-24-chat/design.md`. What this model has to do with key updates
+in the code is in D9 of `openspec/changes/key-updates/design.md`.
 
 | File | Content |
 |---|---|
@@ -22,7 +23,7 @@ start command are in D9 and D11 of
 
 ## Results
 
-TLC v1.8.0, 16 workers on an Intel Core Ultra 7 265H, 2026-12-23. TLC explored
+TLC v1.8.0, 16 workers on an Intel Core Ultra 7 265H, 2026-12-23 and 2026-12-24. TLC explored
 every state within the bounds and found no violation. Starts are per user; the
 other bounds are totals for both sides. "Repairs" are offers and Welcomes that expire
 or are replaced by a repeated start. Depth and time vary a
@@ -37,12 +38,17 @@ Safety, all with `MaxForged` 2, and `MaxQueue` 1:
 | `SessionCrash.cfg` | 1 | 2 | 2 | 2 | 0 | 0 | 1,298,264 | 36 | 33 s |
 | `SessionLoss.cfg` | 2 | 1 | 2 | 1 | 1 | 0 | 8,066,230 | 44 | 136 s |
 | `SessionLosses.cfg` | 3 | 0 | 1 | 0 | 2 | 0 | 3,336,778 | 48 | 51 s |
-| `SessionExpiry.cfg` | 2 | 0 | 2 | 0 | 0 | 2 | 2,582,787 | 43 | 60 s |
-| `SessionExpiryChat.cfg` | 2 | 2 | 1 | 0 | 0 | 1 | 3,649,856 | 39 | 78 s |
-| `SessionExpiryFaults.cfg` | 2 | 0 | 1 | 1 | 1 | 1 | 687,962 | 38 | 12 s |
-| by hand | 2 | 1 | 1 | 1 | 1 | 1 | 9,136,326 | 42 | 161 s |
+| `SessionExpiry.cfg` | 2 | 0 | 2 | 0 | 0 | 2 | 2,603,947 | 43 | 56 s |
+| `SessionExpiryChat.cfg` | 2 | 2 | 1 | 0 | 0 | 1 | 3,658,532 | 39 | 98 s |
+| `SessionExpiryFaults.cfg` | 2 | 0 | 1 | 1 | 1 | 1 | 688,682 | 38 | 26 s |
+| `SessionUpdates.cfg` | 1 | 2 | 3 | 0 | 0 | 0 | 2,246,874 | 42 | 74 s |
+| `SessionUpdatesCrash.cfg` | 1 | 1 | 3 | 2 | 0 | 0 | 1,302,090 | 40 | 29 s |
+| by hand | 2 | 1 | 1 | 1 | 1 | 1 | 9,144,386 | 42 | 249 s |
+| by hand | 1 | 2 | 3 | 1 | 0 | 0 | 11,004,652 | 43 | 434 s |
+| by hand | 1 | 0 | 4 | 0 | 0 | 0 | 59,908 | 41 | 3 s |
 
-The last run is `SessionExpiryFaults.cfg` with `MaxChats` 1.
+The runs by hand are `SessionExpiryFaults.cfg` with `MaxChats` 1, and `SessionUpdates.cfg` with
+`MaxCrashes` 1, and with `MaxChats` 0 and `MaxRekeys` 4.
 
 Properties: `TypeOK`, `NoPlaintextOnWire` (INV-1), `ConsentBeforeInstall` and
 `PinnedPeerOnly` (INV-2), `PersistBeforeSend` and `NoKeyReuse` (INV-3),
@@ -61,10 +67,12 @@ replays everything:
 | `LiveExpiry.cfg` | 4 | 0 | 0 | 0 | 0 | 2 | 95,590 | 32 | 12 s |
 | `LiveExpiryLoss.cfg` | 4 | 0 | 0 | 0 | 1 | 1 | 273,678 | 36 | 33 s |
 | `LiveExpiryUpdate.cfg` | 4 | 0 | 1 | 0 | 0 | 1 | 25,590 | 30 | 3 s |
+| by hand | 2 | 0 | 3 | 2 | 0 | 0 | 796,454 | 36 | 188 s |
 | by hand, before Repairs existed | 4 | 1 | 1 | 1 | 1 | 0 | 3,461,620 | 43 | 545 s |
 
-The last run is not part of `check.sh` because of its length. To repeat it, copy
-`LiveRestart.cfg` and set `MaxCrashes` and `MaxRekeys` to 1.
+The last two runs are not part of `check.sh` because of their length. To repeat them, set
+`MaxRekeys` to 3 in a copy of `LiveUpdate.cfg`, and `MaxCrashes` and `MaxRekeys` to 1 in a copy
+of `LiveRestart.cfg`.
 
 ## Fairness assumptions
 
@@ -83,10 +91,11 @@ cause a wrong state.
 ## What remains unproven
 
 - **Anything beyond the bounds.** This is exhaustive checking of small cases, not a
-  proof. A fault that needs three updates in one session would be missed.
+  proof. Three updates in one session are covered, but not together with a second session, an
+  expiry or lost state. A fault that needs that, or five updates, would be missed.
 - **All cryptography**, including that OpenMLS behaves as the model assumes.
 - **Atomic saves.** The model assumes them; the code has to provide them.
-- **Not modelled:** IRC lines and their order, sequence numbers and gaps of chat, the
+- **Not modelled:** when an update is due, what an update may change, IRC lines and their order, sequence numbers and gaps of chat, the
   window of accepted messages, padding, a new pin, fragments and reassembly, dates and throttling (an
   offer or Welcome may expire, or be replaced, at any moment), the JSON protocol, the PSK,
   the suite, group membership, limits on message counters,

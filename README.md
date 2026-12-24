@@ -186,7 +186,6 @@ The specification is in `openspec/specs/`. The designs behind it are in
 `2026-12-23-helper-foundation/design.md` for the helper,
 `2026-12-23-wire-format/design.md` for how messages travel in IRC lines,
 `2026-12-23-session-start/design.md` for how a session starts,
-`2026-12-24-chat/design.md` for how chat is sent and
-`2026-12-24-key-updates/design.md` for how the keys are replaced. The design of the WeeChat
-script is in `openspec/changes/weechat-script/design.md`. What the model checks,
-its bounds and what remains unproven are in `formal/README.md`.
+`2026-12-24-chat/design.md` for how chat is sent,
+`2026-12-24-key-updates/design.md` for how the keys are replaced and
+`2026-12-24-weechat-script/design.md` for the WeeChat script. What the model checks, its bounds and what remains unproven are in `formal/README.md`.

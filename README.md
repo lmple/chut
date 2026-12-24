@@ -163,6 +163,52 @@ and read messages for as long as the copied keys are valid.
 - Protection against a power cut relies on SQLite and on a disk that writes when told
   to. It was tested by killing the program, not by cutting the power.
 
+## Cryptography
+
+chut writes no cryptography of its own. It uses MLS ([RFC 9420](https://www.rfc-editor.org/rfc/rfc9420)),
+the IETF standard for encrypted messaging, through the library [OpenMLS](https://github.com/openmls/openmls).
+A session is an MLS group of exactly two.
+
+There is one fixed set of algorithms, `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519`. It is never
+negotiated, so nobody can push you to a weaker one.
+
+| Purpose | Algorithm | Why this one |
+|---|---|---|
+| Agreeing on keys | X25519 and ML-KEM-768 together (X-Wing) | X25519 has long been in use, but a quantum computer would break it. ML-KEM is made to resist one, but is younger. An attacker has to break both |
+| Encrypting messages | AES-256-GCM | Hides the text and detects every change to it. 256-bit keys leave a wide margin, also against quantum computers |
+| Deriving keys | HKDF with SHA-384 | Gives every message a key of its own, with a margin that fits AES-256 |
+| Proving who you are | Ed25519 | A signature has 64 bytes, and every message carries one. The post-quantum ML-DSA-44 needs 2420, which would be several more IRC lines for each message |
+| Fingerprint | SHA-256 of the Ed25519 public key | Short enough to compare by phone, and finding another key with the same one is not feasible |
+| Optional pre-shared key | 256 random bits, mixed in by MLS | A second lock: without it, breaking the key agreement or forging a signature is not enough to get into a session |
+
+What this gives you:
+
+- **Recorded traffic should stay secret**, even if someone has a quantum computer one day.
+- **Old messages stay secret if your keys are stolen.** The key of a message is deleted after use. Keys
+  of missing messages, and those of the time before the last replacement, are kept a while for late ones.
+- **A theft of the keys heals.** Once both of you have replaced your keys, a thief who only copied the
+  old ones cannot read what follows. One replacement takes up to 23 IRC lines, so chut does it at most
+  daily by itself, and not with each message. Your identity key is never replaced: a thief who has it can
+  still impersonate you.
+- **Messages cannot be changed, forged or repeated** by the IRC server without chut refusing them.
+- **The exact length is hidden**: messages are filled up to steps of 64 bytes.
+
+FiSH, in comparison, encrypts with Blowfish and one shared key. It does not detect changed messages, and
+whoever gets the key can read everything that was ever encrypted with it.
+
+What to know before you trust it:
+
+- **Identities are not safe from quantum computers**, as said at the top. That only helps an attacker who
+  has one while you chat, not one who reads recordings later. A pre-shared key that stays secret covers
+  this gap as well.
+- **The set of algorithms is not final.** It comes from an
+  [IETF draft](https://datatracker.ietf.org/doc/draft-ietf-mls-pq-ciphersuites/). If the final standard
+  differs, chut has to change, and both of you need the new version and a new session.
+- **The libraries are young.** Key agreement and encryption are computed by
+  [libcrux](https://github.com/cryspen/libcrux). Parts of it are formally verified, but it is a pre-release.
+  Signatures are made by `ed25519-dalek`.
+- **Nobody has audited** how chut puts these parts together.
+
 ## Checks
 
 Needs Java, [OpenSpec](https://github.com/Fission-AI/OpenSpec), `cargo-audit`

@@ -11,10 +11,10 @@ removed once to see that a test fails.
 
 ## 2. MLS and database
 
-- [ ] 2.1 Make a proposal, answer it, commit alone and apply a commit (D2; SES-13); verify that all keys are new that should be, and correct the table of sizes if it differs
-- [ ] 2.2 Check what an update may change (D4; SES-12); verify every refusal with messages made directly with OpenMLS, and that nothing changes
-- [ ] 2.3 Read the kind and the epoch of an encrypted message (D5), and suggest `rekey` after too many lost messages (D8; SES-19); verify late chat of one and two epochs before, and 1001 lost messages followed by an update
-- [ ] 2.4 Add the two columns with schema version 4 (D3); verify that a version 3 file is refused with a hint and unchanged, and that what does not belong together is damage
+- [x] 2.1 Make a proposal, answer it, commit alone and apply a commit (D2; SES-13); verify that all keys are new that should be, and correct the table of sizes if it differs
+- [x] 2.2 Check what an update may change (D4; SES-12); verify every refusal with messages made directly with OpenMLS, and that nothing changes
+- [x] 2.3 Read the kind and the epoch of an encrypted message (D5), and suggest `rekey` after too many lost messages (D8; SES-19); verify late chat of one and two epochs before, and 1001 lost messages followed by an update
+- [x] 2.4 Add the two columns with schema version 4 (D3); verify that a version 3 file is refused with a hint and unchanged, and that what does not belong together is damage
 
 ## 3. Rules
 

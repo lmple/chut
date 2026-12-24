@@ -8,7 +8,8 @@ use crate::error::{Code, Failure};
 use crate::frame::{self, Room};
 use crate::identity::{Fingerprint, Identity};
 use crate::mls::{
-    self, CLOCK_DIFFERENCE, Content, Encrypted, Message, Mls, Refusal, UncheckedWelcome,
+    self, CLOCK_DIFFERENCE, Content, Encrypted, Kind, Message, Mls, Refusal, SessionId,
+    UncheckedWelcome,
 };
 use crate::pin::{self, Role};
 use crate::protocol::{Event, SessionState};
@@ -245,6 +246,16 @@ impl Session {
             .map_err(reason)?;
         if (usize::try_from(found.0).ok(), found.1) != (Some(expected), offers) {
             return Err(damaged(&"it has keys that belong to nothing"));
+        }
+        let (Some(session), Some(peer)) = (saved.current, self.peer) else {
+            return Ok(());
+        };
+        let update = saved.rekeying.as_deref();
+        let is_right = self
+            .read(store, |mls| is_waiting(mls, session, peer.role, update))
+            .map_err(reason)?;
+        if !is_right {
+            return Err(damaged(&"its waiting update does not belong to its keys"));
         }
         Ok(())
     }
@@ -631,6 +642,7 @@ impl Session {
             saved.control = None;
             saved.accepted = Some(hash);
             saved.ack = Some(ack.clone());
+            saved.rekeyed = Some(now.date);
             Ok(ack)
         })?;
         self.ack_sent = Some(now.instant);
@@ -720,6 +732,29 @@ impl Session {
         }
         Ok(effects)
     }
+}
+
+/// Whether exactly this update can be waiting in a session. B still has the epoch in which it
+/// made its proposal, and A has already left the one that its commit ends.
+fn is_waiting(
+    mls: &Mls<'_>,
+    session: SessionId,
+    role: Role,
+    update: Option<&[u8]>,
+) -> Result<bool, mls::Error> {
+    let epoch = mls.epoch(session)?;
+    let has_proposal = mls.has_proposal(session)?;
+    let Some(update) = update else {
+        return Ok(!has_proposal);
+    };
+    let Ok(Message::Encrypted(update)) = mls::read(update) else {
+        return Ok(false);
+    };
+    let expected = match role {
+        Role::A => (Kind::Commit, update.epoch().checked_add(1), false),
+        Role::B => (Kind::Proposal, Some(update.epoch()), true),
+    };
+    Ok(update.session() == Some(session) && expected == (update.kind(), Some(epoch), has_proposal))
 }
 
 fn refuse(refusal: Refusal) -> Effect {

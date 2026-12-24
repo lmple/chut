@@ -806,7 +806,10 @@ fn a_text_that_is_not_sent_uses_up_nothing() {
     });
     assert!(blocked.is_ok());
     let before = a.file();
-    let Sent::Failed(failure) = a.send("secretword", None) else {
+    // chut would call this state damaged, so it must not be checked here.
+    let room = Room::new(None, "nick").unwrap();
+    let sent = a.session.send(&mut a.store, &text("secretword"), room);
+    let Ok(Sent::Failed(failure)) = sent else {
         panic!("it was encrypted");
     };
     assert_eq!(failure.code, Code::Refused);
@@ -932,7 +935,7 @@ fn after_too_many_lost_messages_a_new_session_helps() {
     for _ in 0..2 {
         let (code, reason) = b.refuses(&a.say("too far"));
         assert_eq!(code, Code::RejectedMessage);
-        assert!(reason.contains("both run start"), "{reason}");
+        assert!(reason.contains("Run rekey"), "{reason}");
     }
     connect(&mut a, &mut b);
     assert_eq!(b.receive(&a.say("again")), [chat(1, "again", false)]);
@@ -1149,7 +1152,7 @@ fn a_state_that_does_not_belong_together_is_damage() {
         result.is_ok() && side.saved() != before
     };
     // The states that exist, and what must not be found in any of them.
-    let changes: [(&str, Change); 14] = [
+    let changes: [(&str, Change); 16] = [
         ("not starting", &|saved| saved.starting = false),
         ("b starting without an offer", &|saved| {
             saved.starting |= saved.ack.is_some();
@@ -1160,10 +1163,12 @@ fn a_state_that_does_not_belong_together_is_damage() {
             saved.starting = saved.control.is_none();
             saved.ack = None;
             saved.accepted = None;
+            saved.rekeyed = None;
         }),
         ("other session", &|saved| saved.current = Some([7; 16])),
         ("no session", &|saved| {
             (saved.current, saved.accepted, saved.ack) = (None, None, None);
+            saved.rekeyed = None;
         }),
         ("same session", &|saved| saved.next = saved.current),
         ("next", &|saved| {
@@ -1188,6 +1193,10 @@ fn a_state_that_does_not_belong_together_is_damage() {
         ("no offer", &|saved| {
             saved.newest_offer = None;
             saved.answered_offer = Some(vec![7]);
+        }),
+        ("update", &|saved| saved.rekeying = Some(vec![7])),
+        ("date of the keys", &|saved| {
+            saved.rekeyed = saved.rekeyed.is_none().then_some(7);
         }),
     ];
     for (what, act) in changes {
@@ -1218,6 +1227,77 @@ fn a_state_that_does_not_belong_together_is_damage() {
         .change(&mut b.store, |mls, _| Ok(mls.make_offer(T)?));
     assert!(orphan.is_ok());
     damaged(&b);
+}
+
+#[test]
+fn a_waiting_update_that_does_not_belong_to_the_keys_is_damage() {
+    let is_damaged = |side: &Side| match open(side.dir.path()) {
+        Ok(_) => false,
+        Err(failure) => {
+            assert_eq!(failure.code, Code::StateDamaged, "{failure}");
+            assert!(failure.message.contains("update"), "{failure}");
+            true
+        }
+    };
+    let set = |side: &mut Side, update: Option<&[u8]>| {
+        let result = side.session.change(&mut side.store, |_, saved| {
+            saved.rekeying = update.map(<[u8]>::to_vec);
+            Ok(())
+        });
+        assert!(result.is_ok());
+    };
+    fn make(
+        side: &mut Side,
+        make: fn(&Mls<'_>, SessionId) -> Result<Vec<u8>, mls::Error>,
+    ) -> Vec<u8> {
+        let session = side.saved().current.unwrap();
+        let made = side
+            .session
+            .change(&mut side.store, |mls, _| Ok(make(mls, session)?));
+        made.unwrap_or_else(|stop| panic!("{}", Failure::from(stop)))
+    }
+
+    let (mut a, mut b) = connected();
+    let (mut other_a, mut other_b) = connected();
+    let theirs = [
+        make(&mut other_b, |mls, session| mls.propose_update(session)),
+        make(&mut other_a, |mls, session| mls.commit(session)),
+    ];
+    let chat = [a.say("hi"), b.say("hi")];
+
+    let proposal = make(&mut b, |mls, session| mls.propose_update(session));
+    assert!(is_damaged(&b), "B's proposal is not saved");
+    let commit = make(&mut a, |mls, session| mls.commit(session));
+    // The keys of A do not show whether B has confirmed them.
+    assert!(!is_damaged(&a));
+    let wrong = theirs.iter().chain(&chat).map(Vec::as_slice);
+    for wrong in wrong.clone().chain([commit.as_slice(), b"7"]) {
+        set(&mut b, Some(wrong));
+        assert!(is_damaged(&b));
+    }
+    set(&mut b, Some(&proposal));
+    assert!(!is_damaged(&b));
+    for wrong in wrong.chain([proposal.as_slice(), b"7"]) {
+        set(&mut a, Some(wrong));
+        assert!(is_damaged(&a));
+    }
+    set(&mut a, Some(&commit));
+    assert!(!is_damaged(&a));
+    // A has made another commit since.
+    make(&mut a, |mls, session| mls.commit(session));
+    assert!(is_damaged(&a));
+}
+
+#[test]
+fn b_saves_when_the_session_began() {
+    let (mut a, mut b) = connected();
+    assert_eq!((a.saved().rekeyed, b.saved().rekeyed), (None, Some(T)));
+    b.now.date += HOUR;
+    connect(&mut a, &mut b);
+    assert_eq!(
+        (a.saved().rekeyed, b.saved().rekeyed),
+        (None, Some(T + HOUR))
+    );
 }
 
 #[test]

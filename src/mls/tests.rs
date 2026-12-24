@@ -8,8 +8,10 @@ use openmls::prelude::{
 use proptest::prelude::*;
 use std::fs;
 use std::mem;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use tempfile::TempDir;
+
+mod updates;
 
 const NOW: u64 = 2_000_000_000;
 const PSK: [u8; 32] = [
@@ -724,7 +726,7 @@ fn up_to_1000_messages_may_be_missing() {
         mem::swap(&mut from, &mut to);
     }
     let message = Refusal::TooManyLost.to_string();
-    assert!(message.contains("both run start"), "{message}");
+    assert!(message.contains("Run rekey"), "{message}");
 }
 
 /// The lengths of messages, as in D5 of the change chat.
@@ -852,24 +854,43 @@ fn deleting_leaves_only_what_is_still_needed() {
     assert_eq!(a.decrypt(&ack), Ok(Content::Acknowledgement));
 }
 
-/// The offer again, with an encryption key that cannot be used, signed by its owner.
-fn unusable_offer(side: &mut Side) -> Vec<u8> {
+/// Signs a part of a message as MLS does. The signature follows it, after its length.
+fn sign_again(side: &Side, label: &[u8], message: &mut [u8], part: Range<usize>) {
     use ed25519_dalek::Signer;
     use openmls::prelude::tls_codec::VLBytes;
 
+    let at = part.end + 2;
+    let content = (
+        VLBytes::from([b"MLS 1.0 ", label].concat()),
+        VLBytes::from(message[part].to_vec()),
+    );
+    let content = content.tls_serialize_detached().unwrap();
+    let signature = side.identity.key().sign(&content);
+    message[at..at + 64].copy_from_slice(&signature.to_bytes());
+}
+
+/// An offer with a key for the Welcome that cannot be used, signed by its owner.
+fn unusable_offer(side: &mut Side) -> Vec<u8> {
     // Message header (4 bytes), version, suite, length and key; at the end no
     // extensions and a signature with its length.
     let mut offer = side.offer(NOW);
     assert_eq!(offer[8..10], [0x44, 0xc0]);
     offer[10..10 + 1184].fill(0xff);
-    let signed = offer.len() - 66;
-    let content = (
-        VLBytes::from(b"MLS 1.0 KeyPackageTBS".to_vec()),
-        VLBytes::from(offer[4..signed].to_vec()),
-    );
-    let content = content.tls_serialize_detached().unwrap();
-    let signature = side.identity.key().sign(&content);
-    offer[signed + 2..].copy_from_slice(&signature.to_bytes());
+    let end = offer.len() - 66;
+    sign_again(side, b"KeyPackageTBS", &mut offer, 4..end);
+    offer
+}
+
+/// The same with the key for updates, which has a signature of its own.
+fn offer_with_unusable_leaf_key(side: &mut Side) -> Vec<u8> {
+    const LEAF: usize = 10 + 1216;
+    let mut offer = side.offer(NOW);
+    assert_eq!(offer[LEAF..LEAF + 2], [0x44, 0xc0]);
+    offer[LEAF + 2..LEAF + 2 + 1184].fill(0xff);
+    // After the leaf's signature come the extensions of the offer, which are none.
+    let end = offer.len() - 66;
+    sign_again(side, b"LeafNodeTBS", &mut offer, LEAF..end - 1 - 66);
+    sign_again(side, b"KeyPackageTBS", &mut offer, 4..end);
     offer
 }
 

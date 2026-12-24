@@ -16,7 +16,7 @@ pub const FILE: &str = "session.db";
 
 /// Marks a database as ours: "chut" in ASCII.
 const APPLICATION_ID: u32 = 0x6368_7574;
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
 const SCHEMA: &str = "
     CREATE TABLE helper (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -52,9 +52,15 @@ const SCHEMA: &str = "
         -- one received. 0 if there was none.
         chat_sent INTEGER NOT NULL DEFAULT 0,
         chat_received INTEGER NOT NULL DEFAULT 0,
+        -- The proposal of B or the commit of A that waits in the current session, exactly as
+        -- sent. While a start command is open it is kept, but not sent.
+        rekeying BLOB,
+        -- B: when its keys were last replaced, or when the session was installed.
+        rekeyed INTEGER,
         CHECK ((control IS NULL) = (control_date IS NULL)),
         CHECK (next IS NULL OR control IS NOT NULL),
-        CHECK (current IS NOT NULL OR (chat_sent = 0 AND chat_received = 0))
+        CHECK (current IS NOT NULL OR (chat_sent = 0 AND chat_received = 0
+            AND rekeying IS NULL AND rekeyed IS NULL))
     ) STRICT;
     INSERT INTO session (id, starting) VALUES (1, 0);
 ";
@@ -422,10 +428,10 @@ mod tests {
         assert_damaged("second page overwritten", &wrecked);
 
         let mut newer = good.clone();
-        newer[63] = 4;
+        newer[63] = 5;
         assert_damaged("newer version", &newer);
 
-        for version in [1, 2] {
+        for version in [1, 2, 3] {
             let mut older = good.clone();
             older[63] = version;
             let message = assert_damaged("older version", &older);

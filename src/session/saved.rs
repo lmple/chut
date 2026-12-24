@@ -29,6 +29,8 @@ pub(super) struct Saved {
     pub ack: Option<Vec<u8>>,
     pub chat_sent: u64,
     pub chat_received: u64,
+    pub rekeying: Option<Vec<u8>>,
+    pub rekeyed: Option<u64>,
 }
 
 /// SQLite has only signed numbers.
@@ -71,6 +73,8 @@ impl Saved {
                 ack: row.get("ack")?,
                 chat_sent: number(row, "chat_sent")?,
                 chat_received: number(row, "chat_received")?,
+                rekeying: row.get("rekeying")?,
+                rekeyed: date(row, "rekeyed")?,
             })
         })
     }
@@ -83,7 +87,8 @@ impl Saved {
                     next = :next, newest_offer = :newest_offer,
                     answered_offer = :answered_offer, psk_used = :psk_used, control = :control,
                     control_date = :control_date, accepted = :accepted, ack = :ack,
-                    chat_sent = :chat_sent, chat_received = :chat_received",
+                    chat_sent = :chat_sent, chat_received = :chat_received,
+                    rekeying = :rekeying, rekeyed = :rekeyed",
                 named_params! {
                     ":peer": self.peer,
                     ":starting": self.starting,
@@ -98,15 +103,18 @@ impl Saved {
                     ":ack": self.ack,
                     ":chat_sent": self.chat_sent.cast_signed(),
                     ":chat_received": self.chat_received.cast_signed(),
+                    ":rekeying": self.rekeying,
+                    ":rekeyed": signed(self.rekeyed)?,
                 },
             )
             .map(|_| ())
     }
 
-    /// Installs a session, in which all chat is counted from 1 again. Returns the old one,
-    /// whose keys have to be deleted.
+    /// Installs a session, in which all chat is counted from 1 again and no update waits.
+    /// Returns the old one, whose keys have to be deleted.
     pub fn install(&mut self, session: SessionId) -> Option<SessionId> {
         (self.chat_sent, self.chat_received) = (0, 0);
+        self.rekeying = None;
         self.current.replace(session)
     }
 
@@ -123,6 +131,7 @@ impl Saved {
             && match role {
                 Role::A => {
                     self.ack.is_none()
+                        && self.rekeyed.is_none()
                         && self.next.is_some() == self.control.is_some()
                         && (self.next.is_some() || self.psk_used.is_none())
                         && (self.next.is_none() || self.starting && self.answered_offer.is_some())
@@ -136,6 +145,7 @@ impl Saved {
                         && (self.control.is_none()
                             || self.newest_offer == self.control.as_ref().map(|offer| offer.date))
                         && self.ack.is_some() == self.current.is_some()
+                        && self.rekeyed.is_some() == self.current.is_some()
                 }
             }
     }

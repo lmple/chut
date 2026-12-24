@@ -13,17 +13,18 @@ use openmls::group::{JoinBuilder, LeafNodeLifetimePolicy, ProcessedWelcome};
 use openmls::messages::group_info::GroupInfoError;
 use openmls::prelude::tls_codec::{DeserializeBytes, Serialize as _};
 use openmls::prelude::{
-    BasicCredential, Capabilities, Ciphersuite, CreateMessageError, CreationFromExternalError,
-    Credential, CredentialType, CredentialWithKey, Extension, GroupId, KeyPackage, KeyPackageIn,
-    KeyPackageRef, LeafNode, Lifetime, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig,
-    MlsMessageBodyIn, MlsMessageIn, MlsMessageOut, OpenMlsProvider, OpenMlsRand,
-    PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, PreSharedKeyId, ProcessMessageError,
-    ProcessedMessageContent, ProtocolMessage, ProtocolVersion, Psk as PskId,
-    SenderRatchetConfiguration, SignatureScheme, ValidationError, Welcome, WelcomeError,
+    BasicCredential, Capabilities, Ciphersuite, ContentType, CreateMessageError,
+    CreationFromExternalError, Credential, CredentialType, CredentialWithKey, Extension, GroupId,
+    KeyPackage, KeyPackageIn, KeyPackageRef, LeafNode, Lifetime, MlsGroup, MlsGroupCreateConfig,
+    MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut, OpenMlsProvider,
+    OpenMlsRand, PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, PreSharedKeyId, ProcessMessageError,
+    ProcessedMessage, ProcessedMessageContent, Proposal, ProtocolMessage, ProtocolVersion,
+    Psk as PskId, QueuedProposal, SenderRatchetConfiguration, SignatureScheme, StageCommitError,
+    ValidationError, Welcome, WelcomeError,
 };
 use openmls::schedule::errors::PskError;
 use openmls::storage::StorageProvider;
-use openmls::treesync::LeafNodeSource;
+use openmls::treesync::{LeafNodeParameters, LeafNodeSource};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider;
 use openmls_sqlite_storage::SqliteStorageProvider;
@@ -138,7 +139,7 @@ impl fmt::Display for Refusal {
             Self::TooManyLost => write!(
                 formatter,
                 "more than {MAX_SKIPPED} messages in a row were lost, so new ones cannot be \
-                 read. You and your peer must both run start"
+                 read. Run rekey to replace the keys. It is enough if one of you does"
             ),
             Self::Content { reason, length } => write!(
                 formatter,
@@ -192,13 +193,38 @@ pub struct UncheckedOffer(KeyPackageIn);
 /// See [`Mls::join`].
 pub struct UncheckedWelcome(Welcome);
 
-/// See [`Mls::decrypt`].
+/// See [`Mls::decrypt`], [`Mls::commit_update`] and [`Mls::apply`].
 pub struct Encrypted(ProtocolMessage);
+
+/// What an encrypted message is for. It is not encrypted itself, so anyone can change it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Chat or an acknowledgement.
+    Content,
+    /// B asks for new keys.
+    Proposal,
+    /// A replaces keys.
+    Commit,
+}
 
 impl Encrypted {
     /// The session it claims to belong to, if the ID has the form of ours.
     pub fn session(&self) -> Option<SessionId> {
         self.0.group_id().as_slice().try_into().ok()
+    }
+
+    /// The epoch it claims to be from.
+    pub fn epoch(&self) -> u64 {
+        self.0.epoch().as_u64()
+    }
+
+    /// What it claims to be for.
+    pub fn kind(&self) -> Kind {
+        match self.0.content_type() {
+            ContentType::Application => Kind::Content,
+            ContentType::Proposal => Kind::Proposal,
+            ContentType::Commit => Kind::Commit,
+        }
     }
 }
 
@@ -348,6 +374,25 @@ fn check_extensions<'e>(
             "it has an extension that chut does not use",
         )),
     }
+}
+
+/// Whether an update changes nothing but keys (SES-12). OpenMLS does not check this.
+fn check_update(old: &LeafNode, new: &LeafNode, peer: Fingerprint) -> Result<(), Refusal> {
+    check_member(new, peer)?;
+    if new.capabilities() == old.capabilities() {
+        Ok(())
+    } else {
+        Err(Refusal::Invalid("an update changes more than keys"))
+    }
+}
+
+/// The part of the group that belongs to the peer.
+fn peer_leaf(group: &MlsGroup) -> Result<&LeafNode, Error> {
+    group
+        .members()
+        .find(|member| member.index != group.own_leaf_index())
+        .and_then(|member| group.public_group().leaf(member.index))
+        .ok_or_else(|| failed("the session has no peer"))
 }
 
 fn credential(fingerprint: Fingerprint) -> Credential {
@@ -649,11 +694,124 @@ impl<'a> Mls<'a> {
         MlsGroup::load(self.provider.storage(), &GroupId::from_slice(&id)).map_err(failed)
     }
 
+    /// Loads a session, which must be saved.
+    fn open(&self, session: SessionId) -> Result<MlsGroup, Error> {
+        self.load(session)?
+            .ok_or_else(|| failed("the session is not saved"))
+    }
+
+    /// Loads the session that a message claims to belong to.
+    fn open_for(&self, message: &Encrypted) -> Result<MlsGroup, Error> {
+        let session = message.session().ok_or(Refusal::UnknownSession)?;
+        Ok(self.load(session)?.ok_or(Refusal::UnknownSession)?)
+    }
+
     /// The epoch of a session, which must be saved.
     pub fn epoch(&self, session: SessionId) -> Result<u64, Error> {
-        self.load(session)?
-            .map(|group| group.epoch().as_u64())
-            .ok_or_else(|| failed("the session is not saved"))
+        Ok(self.open(session)?.epoch().as_u64())
+    }
+
+    /// B: whether a proposal waits in a session, which must be saved.
+    pub fn has_proposal(&self, session: SessionId) -> Result<bool, Error> {
+        Ok(self.open(session)?.has_pending_proposals())
+    }
+
+    /// B: asks for new keys. Until the commit is applied, B cannot encrypt.
+    pub fn propose_update(&self, session: SessionId) -> Result<Vec<u8>, Error> {
+        let (proposal, _) = self
+            .open(session)?
+            .propose_self_update(&self.provider, &self.signer, LeafNodeParameters::default())
+            .map_err(failed)?;
+        proposal.tls_serialize_detached().map_err(failed)
+    }
+
+    /// A: replaces only its own keys, as every commit without a proposal does. The new ones are
+    /// in use when this returns, and B needs the commit to follow.
+    pub fn commit(&self, session: SessionId) -> Result<Vec<u8>, Error> {
+        self.commit_in(self.open(session)?)
+    }
+
+    /// A: answers a proposal of B. Replaces the keys of both, as [`Self::commit`] does.
+    pub fn commit_update(&self, proposal: Encrypted, peer: Fingerprint) -> Result<Vec<u8>, Error> {
+        const OTHER: Refusal = Refusal::Invalid("your peer proposes something other than new keys");
+        let mut group = self.open_for(&proposal)?;
+        let ProcessedMessageContent::ProposalMessage(proposal) =
+            self.process(&mut group, proposal)?
+        else {
+            return Err(OTHER.into());
+        };
+        let Proposal::Update(update) = proposal.proposal() else {
+            return Err(OTHER.into());
+        };
+        check_update(peer_leaf(&group)?, update.leaf_node(), peer)?;
+        group
+            .store_pending_proposal(self.provider.storage(), *proposal)
+            .map_err(failed)?;
+        self.commit_in(group)
+    }
+
+    fn commit_in(&self, mut group: MlsGroup) -> Result<Vec<u8>, Error> {
+        let commit = group
+            .commit_builder()
+            .load_psks(self.provider.storage())
+            .map_err(failed)?
+            // This fails if a key of the peer is not usable. It does not use the database.
+            .build(
+                self.provider.rand(),
+                self.provider.crypto(),
+                &self.signer,
+                |_| true,
+            )
+            .map_err(|_| Refusal::Invalid("no new keys can be made with those of your peer"))?
+            .stage_commit(&self.provider)
+            .map_err(failed)?
+            .into_commit()
+            .tls_serialize_detached()
+            .map_err(failed)?;
+        group.merge_pending_commit(&self.provider).map_err(failed)?;
+        Ok(commit)
+    }
+
+    /// B: applies a commit of A. Returns whether it contains the waiting proposal, which is
+    /// gone in any case.
+    pub fn apply(&self, commit: Encrypted, peer: Fingerprint) -> Result<bool, Error> {
+        const MORE: Refusal = Refusal::Invalid("a commit does more than replace keys");
+        let mut group = self.open_for(&commit)?;
+        let ProcessedMessageContent::StagedCommitMessage(commit) =
+            self.process(&mut group, commit)?
+        else {
+            return Err(Refusal::Invalid("it is not a commit of your peer").into());
+        };
+        // An update is always ours, because OpenMLS refuses one of the author of the commit.
+        let is_update =
+            |proposal: &QueuedProposal| matches!(proposal.proposal(), Proposal::Update(_));
+        if !commit.queued_proposals().all(is_update) {
+            return Err(MORE.into());
+        }
+        let has_proposal = commit.queued_proposals().next().is_some();
+        // Without a proposal, a commit always has new keys, or OpenMLS refuses it.
+        let leaf = commit.update_path_leaf_node().ok_or(MORE)?;
+        check_update(peer_leaf(&group)?, leaf, peer)?;
+        group
+            .merge_staged_commit(&self.provider, *commit)
+            .map_err(failed)?;
+        Ok(has_proposal)
+    }
+
+    fn process(
+        &self,
+        group: &mut MlsGroup,
+        message: Encrypted,
+    ) -> Result<ProcessedMessageContent, Error> {
+        group
+            // Only new members have dates, and those are refused anyway.
+            .process_message_with_lifetime_policy(
+                &self.provider,
+                message.0,
+                LeafNodeLifetimePolicy::Skip,
+            )
+            .map(ProcessedMessage::into_content)
+            .map_err(refused_message)
     }
 
     /// How many sessions and offers have keys in the database.
@@ -688,8 +846,7 @@ impl<'a> Mls<'a> {
 
     /// Encrypts a message of ours in the session.
     pub(crate) fn encrypt(&self, session: SessionId, content: &[u8]) -> Result<Vec<u8>, Error> {
-        self.load(session)?
-            .ok_or_else(|| failed("the session is not saved"))?
+        self.open(session)?
             .create_message(&self.provider, &self.signer, content)
             .map_err(|error| match error {
                 CreateMessageError::GroupStateError(error) => {
@@ -705,19 +862,8 @@ impl<'a> Mls<'a> {
 
     /// Decrypts a message of the peer. The same message is accepted only once.
     pub fn decrypt(&self, message: Encrypted) -> Result<Content, Error> {
-        let session = message.session().ok_or(Refusal::UnknownSession)?;
-        let mut group = self.load(session)?.ok_or(Refusal::UnknownSession)?;
-        let message =
-            group
-                .process_message(&self.provider, message.0)
-                .map_err(|error| match error {
-                    ProcessMessageError::StorageError(error) => failed(error),
-                    ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(
-                        MessageDecryptionError::SecretTreeError(error),
-                    )) if error.to_string() == TOO_MANY_SKIPPED => Refusal::TooManyLost.into(),
-                    _ => Refusal::Invalid("it cannot be decrypted, or it arrived before").into(),
-                })?;
-        match message.into_content() {
+        let mut group = self.open_for(&message)?;
+        match self.process(&mut group, message)? {
             ProcessedMessageContent::ApplicationMessage(message) => {
                 Ok(Content::parse(&message.into_bytes()))
             }
@@ -727,10 +873,25 @@ impl<'a> Mls<'a> {
 
     /// Deletes a session and its keys.
     pub fn delete_session(&self, session: SessionId) -> Result<(), Error> {
-        self.load(session)?
-            .ok_or_else(|| failed("the session is not saved"))?
+        self.open(session)?
             .delete(self.provider.storage())
             .map_err(failed)
+    }
+}
+
+/// Tells a failure of ours from an encrypted message that is wrong.
+fn refused_message(error: ProcessMessageError<rusqlite::Error>) -> Error {
+    match error {
+        ProcessMessageError::StorageError(error) => failed(error),
+        // OpenMLS could not read our own keys, which is not the fault of the message.
+        ProcessMessageError::InvalidCommit(error @ StageCommitError::MissingDecryptionKey) => {
+            failed(error)
+        }
+        ProcessMessageError::InvalidCommit(_) => Refusal::Invalid("a commit is not valid").into(),
+        ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(
+            MessageDecryptionError::SecretTreeError(error),
+        )) if error.to_string() == TOO_MANY_SKIPPED => Refusal::TooManyLost.into(),
+        _ => Refusal::Invalid("it cannot be decrypted, or it arrived before").into(),
     }
 }
 

@@ -5,8 +5,8 @@ two people with one device each.
 
 **Not audited, and not usable yet.** So far there is a specification, a
 model of it, and a program that can create an identity, pin a peer, start an encrypted
-session and send chat in it. It cannot replace a session's keys yet, and there is no
-WeeChat script. Do not rely on chut to protect anything.
+session, send chat in it and replace its keys. There is no WeeChat script yet. Do not rely
+on chut to protect anything.
 
 Known gap: messages are encrypted against a future quantum computer, but
 identities are not. Someone who can forge Ed25519 signatures could impersonate
@@ -44,7 +44,7 @@ You and your peer each send the helper these commands, in any order:
 |---|---|
 | `{"type":"pin","fingerprint":"..."}` | Trusts your peer's fingerprint. Compare it over another channel first. Pinning another one deletes the session |
 | `{"type":"start"}` | Agrees to one new session. It begins when both of you have done this. An old session is kept until then |
-| `{"type":"status"}` | Shows the state: `none`, `waiting_for_offer`, `offered`, `welcoming` or `active` |
+| `{"type":"status"}` | Shows the state: `none`, `waiting_for_offer`, `offered`, `welcoming`, `active` or `updating` |
 
 - Your clocks may differ by up to 1 hour.
 - If your peer does not answer within 12 weeks, both of you must run start again.
@@ -60,7 +60,7 @@ You and your peer each send the helper these commands, in any order:
 
 | Event | What it means |
 |---|---|
-| `chat_status` with `queued` | The message waits, and `reason` says for what: the IRC connection, a new session, or lines before it |
+| `chat_status` with `queued` | The message waits, and `reason` says for what: the IRC connection, a new session, new keys, or lines before it |
 | `chat_status` with `sent` | All its lines were given to IRC. It does not mean that your peer has it |
 | `chat_status` with `refused` | It was not sent, or not completely, and `reason` says why |
 | `chat` | Your peer's message. `late` means that a newer one arrived before it |
@@ -70,7 +70,25 @@ You and your peer each send the helper these commands, in any order:
 - Lost messages are not sent again. You see that the last one is missing only when
   another one arrives.
 - Pinning another peer refuses everything that waits.
-- After more than 1000 lost messages in a row, both of you must run start again.
+- After more than 1000 lost messages in a row, one of you must run rekey.
+
+### Replacing the keys
+
+| Command | What it does |
+|---|---|
+| `{"type":"rekey"}` | Replaces the keys of the session. One of you is enough. It cannot be cancelled |
+
+| Event | What it means |
+|---|---|
+| `session` with `updating` | New keys are on their way, and chat that you enter waits for them |
+| `updated` | The keys were replaced. `epoch` is the same number for both of you |
+| `error` with `unconfirmed` | Your peer has not answered yet. chut goes on trying, and your chat waits |
+
+- It also happens by itself once a day, after 5 minutes without chat, if your peer has written
+  within the last hour. On days on which your peer writes nothing, the keys stay the same.
+- It takes up to 23 IRC lines, about 30 seconds at the default speed.
+- The role in `hello` and `pinned` decides whose keys are replaced: `rekey` of B and the daily
+  one replace the keys of both, `rekey` of A only those of A.
 
 ### Optional pre-shared key
 
@@ -112,7 +130,7 @@ curl --fail --location --output tools/tla2tools.jar https://github.com/tlaplus/t
 
 | Command | What it does |
 |---|---|
-| `./check.sh` | Checks the Rust code, validates the specs and runs TLC on every configuration in `formal/`; offline; takes about 10 minutes on 16 cores |
+| `./check.sh` | Checks the Rust code, validates the specs and runs TLC on every configuration in `formal/`; offline; takes about 20 minutes on 16 cores |
 | `cargo audit` | Checks the dependencies for known vulnerabilities; downloads the current advisories |
 | `./tests/check_test.sh` | Tests `check.sh` itself |
 

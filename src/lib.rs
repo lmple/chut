@@ -19,6 +19,7 @@ pub mod protocol;
 pub mod psk;
 pub mod reassembly;
 pub mod reports;
+pub mod schedule;
 pub mod session;
 pub mod state_dir;
 pub mod store;

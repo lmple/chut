@@ -171,6 +171,25 @@ fn an_update_needs_a_session_and_nothing_that_is_open() {
 }
 
 #[test]
+fn only_b_can_replace_the_keys_by_itself_and_not_while_anything_is_open() {
+    let since = |side: &Side| side.session.replaceable_since(&side.store).unwrap();
+    let (a, b) = pair();
+    assert_eq!([since(&a), since(&b)], [None, None]);
+
+    let (mut a, mut b) = connected();
+    assert_eq!([since(&a), since(&b)], [None, Some(T)]);
+    a.now.date += 5;
+    b.now.date += 5;
+    let proposal = repeated(&b.rekey());
+    assert_eq!(since(&b), None);
+    let commit = repeated(&a.receive(&proposal));
+    finish(&mut a, &mut b, &commit);
+    assert_eq!([since(&a), since(&b)], [None, Some(T + 5)]);
+    b.start();
+    assert_eq!(since(&b), None);
+}
+
+#[test]
 fn chat_waits_for_the_update_and_its_numbers_go_on() {
     let (mut a, mut b) = connected();
     a.say("lost");
@@ -178,7 +197,7 @@ fn chat_waits_for_the_update_and_its_numbers_go_on() {
     let proposal = repeated(&b.rekey());
     let state = |side: &Side| side.session.chat_state(&side.store).unwrap();
     assert_eq!(b.send("too early", None), Sent::Waits);
-    assert_eq!(state(&b), ChatState::HeldBack);
+    assert_eq!(state(&b), ChatState::Updating);
     // The other side does not know of the update yet.
     assert_eq!(
         b.receive(&a.say("still")),
@@ -186,7 +205,7 @@ fn chat_waits_for_the_update_and_its_numbers_go_on() {
     );
     let commit = repeated(&a.receive(&proposal));
     assert_eq!(a.send("too early", None), Sent::Waits);
-    assert_eq!(state(&a), ChatState::HeldBack);
+    assert_eq!(state(&a), ChatState::Updating);
     let ack = once(&b.receive(&commit));
     assert_eq!(state(&b), ChatState::Possible);
     a.receive(&ack);

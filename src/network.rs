@@ -123,23 +123,21 @@ impl Network {
         self.chat.clear().into_iter().map(refuse).collect()
     }
 
-    /// Reports the chat that has to wait, once for each message. `is_held_back` says whether
-    /// a start command is open.
-    pub fn report_waiting_chat(&mut self, is_held_back: bool) -> Vec<Event> {
-        const STARTING: &str = "it waits until the session has started";
+    /// Whether lines can be sent, and no chat waits or is half sent.
+    pub fn is_idle(&self) -> bool {
+        self.outbox.room().is_some() && self.chat.is_empty()
+    }
+
+    /// Reports the chat that has to wait, once for each message. If all of it is held back,
+    /// `held_back` says why.
+    pub fn report_waiting_chat(&mut self, held_back: Option<&'static str>) -> Vec<Event> {
         const NO_IRC: &str = "it waits for the IRC connection";
         const LINES: &str = "it waits for lines that are sent before it, one by one";
         const OWN_LINES: &str = "its lines are sent one by one";
         let Unreported { sending, waiting } = self.chat.unreported();
         let is_connected = self.outbox.room().is_some();
         let own = if is_connected { OWN_LINES } else { NO_IRC };
-        let others = if is_held_back {
-            STARTING
-        } else if is_connected {
-            LINES
-        } else {
-            NO_IRC
-        };
+        let others = held_back.unwrap_or(if is_connected { LINES } else { NO_IRC });
         let sending = sending.into_iter().map(|id| (id, own));
         let waiting = waiting.into_iter().map(|id| (id, others));
         sending

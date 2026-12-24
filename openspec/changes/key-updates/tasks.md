@@ -25,9 +25,9 @@ removed once to see that a test fails.
 
 ## 4. Schedule and helper
 
-- [ ] 4.1 Decide when the daily update is due (D7; SES-14); verify every condition just met and just missed, and that the helper does not wake up without a reason
-- [ ] 4.2 Connect `rekey`, `updated` and `updating` (API-5, API-12), and hold chat back with its own reason (D6; SES-15, SES-29); verify every scenario by the order of the lines, and with two running helpers
-- [ ] 4.3 Update the README: `rekey`, the daily update, its events, what waits meanwhile, and what still does not work
+- [x] 4.1 Decide when the daily update is due (D7; SES-14); verify every condition just met and just missed, and that the helper does not wake up without a reason
+- [x] 4.2 Connect `rekey`, `updated` and `updating` (API-5, API-12), and hold chat back with its own reason (D6; SES-15, SES-29); verify every scenario by the order of the lines, and with two running helpers
+- [x] 4.3 Update the README: `rekey`, the daily update, its events, what waits meanwhile, and what still does not work
 
 ## 5. Both sides together
 

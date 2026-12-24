@@ -72,8 +72,10 @@ enum Stop {
 pub enum ChatState {
     /// There is no session, and the user has not started one.
     Impossible,
-    /// Chat has to wait for an open start command or an update.
-    HeldBack,
+    /// Chat has to wait for an open start command.
+    Starting,
+    /// Chat has to wait for an update of the keys.
+    Updating,
     /// There is a session.
     Possible,
 }
@@ -522,11 +524,20 @@ impl Session {
         })
     }
 
+    /// B: when its keys were last replaced, if that can be done now. None on A, which does it
+    /// only for B or its own user.
+    pub fn replaceable_since(&self, store: &Store) -> Result<Option<u64>, Failure> {
+        let saved = self.saved(store)?;
+        Ok(saved.rekeyed.filter(|_| !saved.holds_chat_back()))
+    }
+
     /// Whether chat can be sent.
     pub fn chat_state(&self, store: &Store) -> Result<ChatState, Failure> {
         let saved = self.saved(store)?;
-        Ok(if saved.holds_chat_back() {
-            ChatState::HeldBack
+        Ok(if saved.starting {
+            ChatState::Starting
+        } else if saved.rekeying.is_some() {
+            ChatState::Updating
         } else if saved.current.is_some() {
             ChatState::Possible
         } else {

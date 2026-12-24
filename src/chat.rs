@@ -69,6 +69,11 @@ impl Queue {
         has_room
     }
 
+    /// Whether nothing waits, and nothing is being sent.
+    pub fn is_empty(&self) -> bool {
+        self.sending.is_none() && self.waiting.is_empty()
+    }
+
     /// The text whose turn it is.
     pub fn next(&self) -> Option<&Text> {
         self.waiting.front().map(|(_, text)| text)
@@ -145,8 +150,10 @@ mod tests {
     #[test]
     fn each_message_is_reported_once_and_leaves_the_queue_once() {
         let mut queue = Queue::default();
+        assert!(queue.is_empty());
         for id in [7, 8, 9] {
             queue.add(id, text("a"));
+            assert!(!queue.is_empty());
         }
         queue.begin();
         let expected = Unreported {
@@ -161,6 +168,12 @@ mod tests {
         assert!(queue.clear().is_empty());
         assert_eq!(queue.next(), None);
         assert_eq!(queue.finish(), None);
+
+        queue.add(11, text("a"));
+        queue.begin();
+        assert!(!queue.is_empty());
+        queue.finish();
+        assert!(queue.is_empty());
     }
 
     #[test]

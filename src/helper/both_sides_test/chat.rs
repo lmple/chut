@@ -4,6 +4,7 @@ use super::*;
 use crate::mls::VALID_FOR;
 
 mod faults;
+mod updates;
 
 /// A length of text that needs 12 lines.
 const TWELVE_LINES: usize = 2900;
@@ -110,6 +111,8 @@ impl World {
         fs::read(self.sides[side].path.join(crate::store::FILE)).unwrap()
     }
 }
+
+const REKEY: &str = r#"{"type":"rekey"}"#;
 
 #[test]
 fn a_short_message_is_sent_at_once() {

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const START: &str = r#"{"type":"start"}"#;
+const REKEY: &str = r#"{"type":"rekey"}"#;
 const CONNECTED: &str =
     r#"{"type":"irc_state","connected":true,"target":"peer","prefix_len":null}"#;
 const FAST: &[&str] = &["--burst", "20", "--interval", "1"];
@@ -459,6 +460,44 @@ fn a_pre_shared_key_that_others_can_read_ends_the_helper() {
     let mut a = Helper::start(&user_a.state);
     assert_eq!(error(&a.ask(HELLO)), ("state_exposed", true));
     assert_eq!(a.finish(), (vec![], 1));
+}
+
+#[test]
+fn both_users_can_replace_the_keys() {
+    let (user_a, user_b) = User::pair();
+    let (mut a, mut b) = (user_a.run(FAST), user_b.run(FAST));
+    for side in [&mut a, &mut b] {
+        side.say(CONNECTED);
+        side.say(START);
+    }
+    connect(&mut a, &mut b);
+    let updated = |epoch: u64| json!({"type": "updated", "epoch": epoch});
+    let updating = |epoch| session("updating", Some(epoch), true);
+    let active = |epoch| session("active", Some(epoch), false);
+
+    b.say(REKEY);
+    let [from_a, from_b] = connect(&mut a, &mut b);
+    assert_eq!(from_b, [updating(1), updated(2), active(2)]);
+    assert_eq!(from_a, [updating(2), updated(2), active(2)]);
+
+    a.say(REKEY);
+    let [from_a, from_b] = connect(&mut a, &mut b);
+    assert_eq!(from_a, [updating(3), updated(3), active(3)]);
+    assert_eq!(from_b, [updated(3), active(3)]);
+
+    // The new keys are still there after a restart.
+    assert_eq!(a.finish(), (vec![], 0));
+    let mut a = user_a.run(FAST);
+    a.say(CONNECTED);
+    a.say(r#"{"type":"send_chat","id":1,"text":"hi"}"#);
+    let (line, event) = a.lines();
+    assert_eq!(event["status"], "sent");
+    b.hear(&line);
+    let chat = json!({"type": "chat", "seq": 1, "text": "hi", "late": false});
+    assert_eq!(b.event(), chat);
+    for side in [a, b] {
+        assert_eq!(side.finish(), (vec![], 0));
+    }
 }
 
 #[test]

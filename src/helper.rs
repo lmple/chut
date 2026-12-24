@@ -9,6 +9,7 @@ use crate::outbox::Pace;
 use crate::panics;
 use crate::pin::{self, Role};
 use crate::protocol::{self, ChatStatus, Command, Event, Line, Lines};
+use crate::schedule::Schedule;
 use crate::session::{ChatState, Effect, Now, Sent, Session};
 use crate::state_dir::StateDir;
 use crate::store::{Store, StoreError};
@@ -130,6 +131,7 @@ struct Running {
     store: Store,
     session: Session,
     network: Network,
+    schedule: Schedule,
 }
 
 impl Running {
@@ -138,6 +140,7 @@ impl Running {
     fn begin(
         opened: Opened,
         network: Network,
+        schedule: Schedule,
         now: Now,
         output: &mut impl Write,
     ) -> Result<Self, Ended> {
@@ -179,6 +182,7 @@ impl Running {
             store,
             session,
             network,
+            schedule,
         };
         let waiting = running.session.resume(&mut running.store, now)?;
         running.apply(waiting, now, output)?;
@@ -194,7 +198,12 @@ impl Running {
     ) -> Result<(), Ended> {
         for effect in effects {
             let event = match effect {
-                Effect::Tell(event) => Some(event),
+                Effect::Tell(event) => {
+                    if matches!(event, Event::Chat { .. }) {
+                        self.schedule.received(now.instant);
+                    }
+                    Some(event)
+                }
                 Effect::Refuse(failure) => self.network.refuse(failure, now.instant),
                 Effect::Repeat(message) => {
                     self.network.outbox.set_control(message);
@@ -229,8 +238,16 @@ impl Running {
         // First, because something that is too old must not be sent any more.
         let expired = self.session.expire(&mut self.store, now)?;
         self.apply(expired, now, output)?;
+        if self.update_due(now)? == Some(now.instant) {
+            let update = self.session.rekey(&mut self.store, now)?;
+            self.apply(update, now, output)?;
+        }
         loop {
             while let Some(event) = self.network.poll(now.instant) {
+                // The last line of a message was sent, or the rest of it was given up.
+                if matches!(event, Event::ChatStatus { .. }) {
+                    self.schedule.sent(now.instant);
+                }
                 emit(output, &event)?;
             }
             // Encrypted only now, because until then the session can be replaced (SES-28).
@@ -252,8 +269,28 @@ impl Running {
                 }
             }
         }
-        let is_held_back = self.session.chat_state(&self.store)? == ChatState::HeldBack;
-        emit_all(output, self.network.report_waiting_chat(is_held_back))
+        let held_back = match self.session.chat_state(&self.store)? {
+            ChatState::Starting => Some("it waits until the session has started"),
+            ChatState::Updating => Some("it waits until the keys are replaced"),
+            ChatState::Possible | ChatState::Impossible => None,
+        };
+        emit_all(output, self.network.report_waiting_chat(held_back))
+    }
+
+    /// When the daily update begins if nothing else happens, `now` at the earliest.
+    fn update_due(&self, now: Now) -> Result<Option<Instant>, Failure> {
+        // Chat that is entered already does not have to wait for an update as well.
+        if !self.network.is_idle() {
+            return Ok(None);
+        }
+        let since = self.session.replaceable_since(&self.store)?;
+        Ok(since.and_then(|since| self.schedule.due(since, now)))
+    }
+
+    /// When `poll` has something next, once it has nothing now.
+    fn deadline(&self, now: Now) -> Result<Option<Instant>, Failure> {
+        let deadlines = [self.network.deadline(), self.update_due(now)?];
+        Ok(deadlines.into_iter().flatten().min())
     }
 
     /// Adds chat to the queue. Returns why not, if it is refused.
@@ -297,10 +334,7 @@ impl Running {
                 Code::BadCommand,
                 "the script sent hello twice",
             ))],
-            Command::Rekey {} => vec![Effect::Tell(Event::warning(
-                Code::Refused,
-                "replacing the keys of a session is not implemented yet",
-            ))],
+            Command::Rekey {} => self.session.rekey(store, now)?,
             Command::SendChat { id, text } => {
                 let refused = self.add_chat(id, text)?;
                 refused.map(Effect::Tell).into_iter().collect()
@@ -379,6 +413,7 @@ fn panicked() -> Failure {
 fn talk(
     path: &Path,
     network: Network,
+    schedule: Schedule,
     clock: &impl Fn() -> SystemTime,
     input: impl BufRead + Send + 'static,
     output: &mut impl Write,
@@ -389,10 +424,11 @@ fn talk(
     };
     protocol::parse_hello(&first)?;
     let opened = open(path)?;
-    let mut running = Running::begin(opened, network, present(clock)?, output)?;
+    let mut running = Running::begin(opened, network, schedule, present(clock)?, output)?;
     loop {
-        running.poll(present(clock)?, output)?;
-        let line = match reader.next(running.network.deadline())? {
+        let now = present(clock)?;
+        running.poll(now, output)?;
+        let line = match reader.next(running.deadline(now)?)? {
             Input::Line(line) => line,
             Input::Deadline => continue,
             Input::End | Input::Failed(_) => break,
@@ -419,19 +455,21 @@ pub fn run(
     input: impl BufRead + Send + 'static,
     output: impl Write,
 ) -> Result<(), Failure> {
-    run_with(path, Network::new(pace), SystemTime::now, input, output)
+    let (network, schedule) = (Network::new(pace), Schedule::default());
+    run_with(path, network, schedule, SystemTime::now, input, output)
 }
 
 fn run_with(
     path: &Path,
     network: Network,
+    schedule: Schedule,
     clock: impl Fn() -> SystemTime,
     input: impl BufRead + Send + 'static,
     mut output: impl Write,
 ) -> Result<(), Failure> {
     // No state in memory is used after a panic: the helper only reports it and exits.
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        talk(path, network, &clock, input, &mut output)
+        talk(path, network, schedule, &clock, input, &mut output)
     }))
     .unwrap_or_else(|_| Err(panicked().into()));
     match result {
@@ -538,7 +576,7 @@ mod tests {
     }
 
     /// Input that ends once the output says so.
-    struct EndsLater(Receiver<()>);
+    pub(super) struct EndsLater(pub(super) Receiver<()>);
 
     impl io::Read for EndsLater {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
@@ -549,7 +587,7 @@ mod tests {
     }
 
     /// Output that says when the second line was sent.
-    struct Output(Vec<u8>, mpsc::Sender<()>);
+    pub(super) struct Output(pub(super) Vec<u8>, pub(super) mpsc::Sender<()>);
 
     impl Write for Output {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -587,7 +625,16 @@ mod tests {
         let mut output = Output(Vec::new(), sender);
         let start = Instant::now();
         let input = io::BufReader::new(input);
-        run_with(&path, network, SystemTime::now, input, &mut output).unwrap();
+        let schedule = Schedule::default();
+        run_with(
+            &path,
+            network,
+            schedule,
+            SystemTime::now,
+            input,
+            &mut output,
+        )
+        .unwrap();
         let took = start.elapsed();
         assert!((1..10).contains(&took.as_secs()), "{took:?}");
         let lines = sent(&output.0);
@@ -600,7 +647,7 @@ mod tests {
 
     const T: u64 = 2_000_000_000;
 
-    fn at(date: u64) -> impl Fn() -> SystemTime {
+    pub(super) fn at(date: u64) -> impl Fn() -> SystemTime {
         move || SystemTime::UNIX_EPOCH + Duration::from_secs(date)
     }
 
@@ -611,6 +658,7 @@ mod tests {
         run_with(
             path,
             Network::new(Pace::default()),
+            Schedule::default(),
             at(date),
             input,
             &mut output,
@@ -677,6 +725,7 @@ mod tests {
         run_with(
             &path,
             network,
+            Schedule::default(),
             clock,
             io::BufReader::new(input),
             &mut output,
@@ -696,7 +745,8 @@ mod tests {
         let clock = || SystemTime::UNIX_EPOCH - Duration::from_secs(1);
         let input = io::Cursor::new(format!("{HELLO}\n"));
         let network = Network::new(Pace::default());
-        let failure = run_with(&path, network, clock, input, Vec::new()).unwrap_err();
+        let schedule = Schedule::default();
+        let failure = run_with(&path, network, schedule, clock, input, Vec::new()).unwrap_err();
         assert_eq!(failure.code, Code::Internal);
         assert!(failure.message.contains("1970"), "{failure}");
     }

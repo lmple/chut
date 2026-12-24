@@ -112,7 +112,13 @@ impl Side {
     fn run(path: PathBuf, pace: Pace, now: Now) -> Self {
         let mut output = Vec::new();
         let opened = open(&path).unwrap();
-        let running = must(Running::begin(opened, Network::new(pace), now, &mut output));
+        let running = must(Running::begin(
+            opened,
+            Network::new(pace),
+            Schedule::default(),
+            now,
+            &mut output,
+        ));
         Self {
             path,
             running,
@@ -122,9 +128,13 @@ impl Side {
         }
     }
 
-    fn state(&self) -> Value {
+    fn status(&self) -> Value {
         let status = self.running.session.status(&self.running.store).unwrap();
-        serde_json::to_value(status).unwrap()["state"].clone()
+        serde_json::to_value(status).unwrap()
+    }
+
+    fn state(&self) -> Value {
+        self.status()["state"].clone()
     }
 
     /// The control message and the acknowledgement that are saved.
@@ -328,7 +338,7 @@ impl World {
             let deadlines = self
                 .sides
                 .iter()
-                .filter_map(|side| side.running.network.deadline())
+                .filter_map(|side| side.running.deadline(self.now()).unwrap())
                 .map(|deadline| deadline.saturating_duration_since(self.started));
             let coming = self.coming.iter().map(|(time, ..)| *time);
             let Some(next) = coming.chain(deadlines).min() else {
@@ -477,6 +487,7 @@ fn child_talks() {
     let mut running = must(Running::begin(
         opened,
         Network::new(pace()),
+        Schedule::default(),
         now,
         &mut output,
     ));

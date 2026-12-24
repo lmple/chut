@@ -460,3 +460,48 @@ fn a_pre_shared_key_that_others_can_read_ends_the_helper() {
     assert_eq!(error(&a.ask(HELLO)), ("state_exposed", true));
     assert_eq!(a.finish(), (vec![], 1));
 }
+
+#[test]
+fn chat_is_sent_in_order_without_any_further_command() {
+    let (user_a, user_b) = User::pair();
+    let (mut a, mut b) = (user_a.run(FAST), user_b.run(FAST));
+    for side in [&mut a, &mut b] {
+        side.say(CONNECTED);
+        side.say(START);
+    }
+    connect(&mut a, &mut b);
+    assert_eq!(a.finish().1, 0);
+
+    // The session is still there after a restart.
+    let mut a = user_a.run(&["--burst", "4", "--interval", "1"]);
+    a.say(CONNECTED);
+    let long = "é".repeat(700);
+    for (id, text) in [(1, long.as_str()), (2, "short")] {
+        a.say(&json!({"type": "send_chat", "id": id, "text": text}).to_string());
+    }
+    let (first, event) = a.lines();
+    assert_eq!((first.len(), &event["status"]), (4, &json!("queued")));
+    let (none, event) = a.lines();
+    assert_eq!((none.len(), &event["status"]), (0, &json!("queued")));
+    let (rest, event) = a.lines();
+    assert_eq!(first.len() + rest.len(), count(&first[0]));
+    let sent = |id| json!({"type": "chat_status", "id": id, "status": "sent", "reason": null});
+    assert_eq!(event, sent(1));
+    let (last, event) = a.lines();
+    assert_eq!((last.len(), event), (1, sent(2)));
+
+    for lines in [first, rest, last] {
+        b.hear(&lines);
+    }
+    let chat = |seq, text| json!({"type": "chat", "seq": seq, "text": text, "late": false});
+    assert_eq!(b.event(), chat(1, long.as_str()));
+    assert_eq!(b.event(), chat(2, "short"));
+    b.say(r#"{"type":"send_chat","id":1,"text":"answer"}"#);
+    let (answer, event) = b.lines();
+    assert_eq!(event, sent(1));
+    a.hear(&answer);
+    assert_eq!(a.event(), chat(1, "answer"));
+    for side in [a, b] {
+        assert_eq!(side.finish(), (vec![], 0));
+    }
+}

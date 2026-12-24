@@ -24,11 +24,11 @@ removed once to see that a test fails.
 
 ## 4. Queue and helper
 
-- [ ] 4.1 Add the queue and the reasons for waiting (D2; SES-15); verify its limit, its order, and that every message ends as sent or refused
-- [ ] 4.2 Let the outbox say when the last line of a chat message was handed over; verify a disconnect in the middle and lines that become shorter
-- [ ] 4.3 Connect `send_chat`, `chat`, `gap` and `chat_status` (API-4, API-5, API-7, ERR-1, ERR-4); verify the events of two running helpers, and that nothing is sent if saving fails
-- [ ] 4.4 `start`, a new pin and expiry (D4; SES-11, SES-28); verify every scenario by the order of the lines
-- [ ] 4.5 Update the README: `send_chat`, its status, gaps, the limits, and what still does not work
+- [x] 4.1 Add the queue and the reasons for waiting (D2; SES-15); verify its limit, its order, and that every message ends as sent or refused
+- [x] 4.2 Let the outbox say when the last line of a chat message was handed over; verify a disconnect in the middle and lines that become shorter
+- [x] 4.3 Connect `send_chat`, `chat`, `gap` and `chat_status` (API-4, API-5, API-7, ERR-1, ERR-4); verify the events of two running helpers, and that nothing is sent if saving fails
+- [x] 4.4 `start`, a new pin and expiry (D4; SES-11, SES-28); verify every scenario by the order of the lines
+- [x] 4.5 Update the README: `send_chat`, its status, gaps, the limits, and what still does not work
 
 ## 5. Both sides together
 

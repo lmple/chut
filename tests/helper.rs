@@ -228,6 +228,14 @@ fn without_a_session_nothing_is_sent() {
     let none = json!({"type": "session", "state": "none", "epoch": null, "chat_paused": false});
     assert_eq!(helper.ask(r#"{"type":"status"}"#), none);
 
+    let chat = r#"{"type":"send_chat","id":7,"text":"hi"}"#;
+    let refused = helper.ask(chat);
+    assert_eq!(
+        (&refused["type"], &refused["id"], &refused["status"]),
+        (&json!("chat_status"), &json!(7), &json!("refused"))
+    );
+    assert!(!refused["reason"].as_str().unwrap().is_empty());
+
     let start = helper.ask(r#"{"type":"start"}"#);
     assert_eq!(error(&start), ("refused", false));
     assert!(start["message"].as_str().unwrap().contains("pin"));
@@ -245,12 +253,13 @@ fn without_a_session_nothing_is_sent() {
         error(&helper.ask(r#"{"type":"irc_line","text":"chut1:x"}"#)),
         ("bad_frame", false)
     );
-    let chat = helper.ask(r#"{"type":"send_chat","id":7,"text":"hi"}"#);
+    // The session may still start.
+    let queued = helper.ask(chat);
     assert_eq!(
-        (&chat["type"], &chat["id"], &chat["status"]),
-        (&json!("chat_status"), &json!(7), &json!("refused"))
+        (&queued["id"], &queued["status"]),
+        (&json!(7), &json!("queued"))
     );
-    assert!(!chat["reason"].as_str().unwrap().is_empty());
+    assert!(!queued["reason"].as_str().unwrap().is_empty());
     writeln!(
         helper.input,
         r#"{{"type":"irc_state","connected":true,"target":"peer","prefix_len":60}}"#

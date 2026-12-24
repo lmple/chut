@@ -4,9 +4,9 @@ End-to-end encrypted 1:1 chat over IRC for WeeChat, meant to replace FiSH. For
 two people with one device each.
 
 **Not audited, and not usable yet.** So far there is a specification, a
-model of it, and a program that can create an identity, pin a peer and start an encrypted
-session. It cannot send chat or replace a session's keys yet, and there is no WeeChat
-script. Do not rely on chut to protect anything.
+model of it, and a program that can create an identity, pin a peer, start an encrypted
+session and send chat in it. It cannot replace a session's keys yet, and there is no
+WeeChat script. Do not rely on chut to protect anything.
 
 Known gap: messages are encrypted against a future quantum computer, but
 identities are not. Someone who can forge Ed25519 signatures could impersonate
@@ -51,6 +51,26 @@ You and your peer each send the helper these commands, in any order:
 - If chut says that your peer's offer is older than one already answered, your peer runs
   start again after 10 minutes. If that does not help, stop chut, delete `session.db`, and
   both of you run start again.
+
+### Chat
+
+| Command | What it does |
+|---|---|
+| `{"type":"send_chat","id":7,"text":"..."}` | Sends text of 1 to 4096 bytes. You choose the `id`, which the status repeats |
+
+| Event | What it means |
+|---|---|
+| `chat_status` with `queued` | The message waits, and `reason` says for what: the IRC connection, a new session, or lines before it |
+| `chat_status` with `sent` | All its lines were given to IRC. It does not mean that your peer has it |
+| `chat_status` with `refused` | It was not sent, or not completely, and `reason` says why |
+| `chat` | Your peer's message. `late` means that a newer one arrived before it |
+| `gap` | `count` messages of your peer are missing. They can still arrive late |
+
+- Up to 50 messages can wait. They are lost if the helper stops.
+- Lost messages are not sent again. You see that the last one is missing only when
+  another one arrives.
+- Pinning another peer refuses everything that waits.
+- After more than 1000 lost messages in a row, both of you must run start again.
 
 ### Optional pre-shared key
 

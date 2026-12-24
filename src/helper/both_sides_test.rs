@@ -17,6 +17,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
 
+mod chat;
+
 const T: u64 = 2_000_000_000;
 const A: usize = 0;
 const B: usize = 1;
@@ -102,23 +104,21 @@ struct Side {
     output: Vec<u8>,
     /// Everything reported that is not a line to send.
     events: Vec<Value>,
+    /// The lines to send.
+    lines: Vec<String>,
 }
 
 impl Side {
-    fn run(path: PathBuf, now: Now) -> Self {
+    fn run(path: PathBuf, pace: Pace, now: Now) -> Self {
         let mut output = Vec::new();
         let opened = open(&path).unwrap();
-        let running = must(Running::begin(
-            opened,
-            Network::new(pace()),
-            now,
-            &mut output,
-        ));
+        let running = must(Running::begin(opened, Network::new(pace), now, &mut output));
         Self {
             path,
             running,
             output,
             events: Vec::new(),
+            lines: Vec::new(),
         }
     }
 
@@ -193,6 +193,7 @@ const NONE: Faults = Faults {
 
 /// Both helpers, and the network between them.
 struct World {
+    pace: Pace,
     sides: Vec<Side>,
     faults: Faults,
     random: Random,
@@ -207,13 +208,20 @@ struct World {
 
 impl World {
     fn new(root: &Path, faults: Faults) -> Self {
+        Self::with_pace(root, faults, pace())
+    }
+
+    fn with_pace(root: &Path, faults: Faults, pace: Pace) -> Self {
         let started = Instant::now();
         let now = Now {
             date: T,
             instant: started,
         };
         Self {
-            sides: NAMES.map(|name| Side::run(root.join(name), now)).into(),
+            pace,
+            sides: NAMES
+                .map(|name| Side::run(root.join(name), pace, now))
+                .into(),
             faults,
             random: Random(faults.seed),
             started,
@@ -250,6 +258,7 @@ impl World {
         let output = std::mem::take(&mut self.sides[side].output);
         let (lines, events) = sorted(&output);
         self.sides[side].events.extend(events);
+        self.sides[side].lines.extend(lines.iter().cloned());
         for line in lines {
             if !self.random.percent(self.faults.lost) {
                 self.deliver(1 - side, &line);
@@ -286,7 +295,7 @@ impl World {
         } = self.sides.remove(side);
         // This gives the lock back, and saves nothing.
         drop(running);
-        let mut new = Side::run(path, now);
+        let mut new = Side::run(path, self.pace, now);
         new.events.splice(0..0, events);
         self.sides.insert(side, new);
         self.collect(side);
@@ -358,8 +367,13 @@ fn a_new_session_needs_this_many_lines() {
     world.assert_connected();
     assert_eq!(world.time, Duration::ZERO);
 
+    assert_eq!(counts(&world.sent), [11, 17, 1]);
+}
+
+/// How many lines of each message were sent in a row.
+fn counts(lines: &[String]) -> Vec<usize> {
     let mut messages: Vec<(MessageId, usize)> = Vec::new();
-    for line in &world.sent {
+    for line in lines {
         assert!(line.len() <= 512);
         let id = parse(line).unwrap().unwrap().id;
         match messages.last_mut() {
@@ -367,8 +381,7 @@ fn a_new_session_needs_this_many_lines() {
             _ => messages.push((id, 1)),
         }
     }
-    let counts: Vec<usize> = messages.into_iter().map(|(_, count)| count).collect();
-    assert_eq!(counts, [11, 17, 1]);
+    messages.into_iter().map(|(_, count)| count).collect()
 }
 
 fn faults() -> impl Strategy<Value = Faults> {
@@ -538,7 +551,7 @@ fn act(root: &Path, side: usize, commands: &[String]) -> Vec<u8> {
         date: T,
         instant: Instant::now(),
     };
-    let mut side = Side::run(root.join(NAMES[side]), now);
+    let mut side = Side::run(root.join(NAMES[side]), pace(), now);
     for command in commands {
         say(&mut side.running, command, now, &mut side.output);
     }

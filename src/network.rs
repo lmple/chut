@@ -1,10 +1,11 @@
 //! What the helper does with IRC: received lines become messages, and waiting messages
 //! become lines. It is given the time, and never reads a clock.
 
+use crate::chat::{Queue, Text, Unreported};
 use crate::error::{Code, Failure};
 use crate::frame::{self, Rejected, Room};
 use crate::outbox::{Action, Outbox, Pace};
-use crate::protocol::Event;
+use crate::protocol::{ChatStatus, Event};
 use crate::reassembly::{Damaged, Reassembly};
 use crate::reports::Reports;
 use std::time::Instant;
@@ -23,6 +24,10 @@ pub enum Received {
 pub struct Network {
     /// What waits to be sent.
     pub(crate) outbox: Outbox,
+    /// Chat of the user that is not sent yet.
+    chat: Queue,
+    /// When the pace allows the next chat message, if it waits only for that.
+    chat_due: Option<Instant>,
     reassembly: Reassembly,
     reports: Reports,
 }
@@ -32,6 +37,8 @@ impl Network {
     pub fn new(pace: Pace) -> Self {
         Self {
             outbox: Outbox::new(pace),
+            chat: Queue::default(),
+            chat_due: None,
             reassembly: Reassembly::default(),
             reports: Reports::default(),
         }
@@ -82,6 +89,65 @@ impl Network {
         self.reports.add(failure, now).map(Event::from)
     }
 
+    /// Adds chat at the end of the queue. Returns why not, if it is refused.
+    pub fn add_chat(&mut self, id: u64, text: Text) -> Option<Event> {
+        let reason = "50 messages are waiting already";
+        (!self.chat.add(id, text)).then(|| Event::chat_status(id, ChatStatus::Refused, reason))
+    }
+
+    /// The chat whose first line can be sent now, and the room in a line. To be called
+    /// after `poll`, because everything else is sent first.
+    pub fn next_chat(&mut self, now: Instant) -> Option<(&Text, Room)> {
+        let text = self.chat.next();
+        let free_at = text.and_then(|_| self.outbox.free_at(now));
+        self.chat_due = free_at.filter(|at| *at > now);
+        text.zip(self.outbox.room())
+            .filter(|_| free_at == Some(now))
+    }
+
+    /// Sends the chat from `next_chat`, which is encrypted now.
+    pub fn send_chat(&mut self, message: Vec<u8>) {
+        self.chat.begin();
+        self.outbox.send_chat(message);
+    }
+
+    /// Gives up the chat from `next_chat`.
+    pub fn refuse_chat(&mut self, reason: &'static str) -> Option<Event> {
+        let id = self.chat.skip()?;
+        Some(Event::chat_status(id, ChatStatus::Refused, reason))
+    }
+
+    /// Gives up all chat.
+    pub fn refuse_all_chat(&mut self, reason: &'static str) -> Vec<Event> {
+        let refuse = |id| Event::chat_status(id, ChatStatus::Refused, reason);
+        self.chat.clear().into_iter().map(refuse).collect()
+    }
+
+    /// Reports the chat that has to wait, once for each message. `is_held_back` says whether
+    /// a start command is open.
+    pub fn report_waiting_chat(&mut self, is_held_back: bool) -> Vec<Event> {
+        const STARTING: &str = "it waits until the session has started";
+        const NO_IRC: &str = "it waits for the IRC connection";
+        const LINES: &str = "it waits for lines that are sent before it, one by one";
+        const OWN_LINES: &str = "its lines are sent one by one";
+        let Unreported { sending, waiting } = self.chat.unreported();
+        let is_connected = self.outbox.room().is_some();
+        let own = if is_connected { OWN_LINES } else { NO_IRC };
+        let others = if is_held_back {
+            STARTING
+        } else if is_connected {
+            LINES
+        } else {
+            NO_IRC
+        };
+        let sending = sending.into_iter().map(|id| (id, own));
+        let waiting = waiting.into_iter().map(|id| (id, others));
+        sending
+            .chain(waiting)
+            .map(|(id, reason)| Event::chat_status(id, ChatStatus::Queued, reason))
+            .collect()
+    }
+
     /// The next thing to tell the script now. To be called until there is none.
     pub fn poll(&mut self, now: Instant) -> Option<Event> {
         if let Some(count) = self.reports.poll(now) {
@@ -97,12 +163,26 @@ impl Network {
                 Code::Refused,
                 "a message needs too many IRC lines and was not sent",
             ),
+            Action::ChatSent => Event::ChatStatus {
+                id: self.chat.finish()?,
+                status: ChatStatus::Sent,
+                reason: None,
+            },
+            Action::ChatTooLong => Event::chat_status(
+                self.chat.finish()?,
+                ChatStatus::Refused,
+                "IRC lines have become shorter, so the rest of it needs too many of them",
+            ),
         })
     }
 
     /// When `poll` has something next, once it has nothing now.
     pub fn deadline(&self) -> Option<Instant> {
-        let deadlines = [self.reports.deadline(), self.outbox.deadline()];
+        let deadlines = [
+            self.reports.deadline(),
+            self.outbox.deadline(),
+            self.chat_due,
+        ];
         deadlines.into_iter().flatten().min()
     }
 }

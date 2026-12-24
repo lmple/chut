@@ -58,6 +58,10 @@ pub enum Action {
     /// Tell the user that a message needs too many lines. A control message is kept and
     /// tried again when lines can be longer.
     TooLong,
+    /// The last line of the chat message was sent.
+    ChatSent,
+    /// The chat message needs too many lines now, and the rest of it is not sent.
+    ChatTooLong,
 }
 
 /// Everything that waits to be sent.
@@ -73,6 +77,8 @@ pub struct Outbox {
     /// The rest of the lines of the first one, or none if it has not started.
     lines: VecDeque<FrameText>,
     control: Option<Control>,
+    /// The chat message is complete, but the caller does not know yet.
+    chat_is_sent: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -81,6 +87,8 @@ enum Item {
     Control,
     /// Another message, which is sent once.
     Once(Vec<u8>),
+    /// The one chat message that is being sent.
+    Chat(Vec<u8>),
 }
 
 /// The control message that the peer has not confirmed yet.
@@ -106,7 +114,29 @@ impl Outbox {
             queue: VecDeque::new(),
             lines: VecDeque::new(),
             control: None,
+            chat_is_sent: false,
         }
+    }
+
+    /// The room in a line, unless nothing can be sent.
+    pub fn room(&self) -> Option<Room> {
+        self.room
+    }
+
+    /// When the first line of another message could be sent, `now` at the earliest. None if
+    /// nothing can be sent, or if other lines have to be sent first.
+    pub fn free_at(&self, now: Instant) -> Option<Instant> {
+        self.room?;
+        let next = self.next_line().map_or(now, |next| next.max(now));
+        self.queue.is_empty().then_some(next)
+    }
+
+    /// Forgets everything that waits, also the rest of a message that is half sent.
+    pub fn clear(&mut self) {
+        self.queue.clear();
+        self.lines.clear();
+        self.control = None;
+        self.chat_is_sent = false;
     }
 
     /// Sets the room in a line, or none while nothing can be sent. If it changes, the
@@ -132,6 +162,12 @@ impl Outbox {
     /// Sends a message once.
     pub fn send(&mut self, message: Vec<u8>) {
         self.enqueue(Item::Once(message));
+    }
+
+    /// Sends a chat message once, and says when it is done. To be called only when `free_at`
+    /// allows it.
+    pub fn send_chat(&mut self, message: Vec<u8>) {
+        self.enqueue(Item::Chat(message));
     }
 
     /// Sends a message again and again until it is confirmed. It replaces the one before.
@@ -164,6 +200,9 @@ impl Outbox {
 
     /// The next thing to do now. To be called until there is none.
     pub fn poll(&mut self, now: Instant) -> Option<Action> {
+        if std::mem::take(&mut self.chat_is_sent) {
+            return Some(Action::ChatSent);
+        }
         let room = self.room?;
         if let Some(control) = &mut self.control
             && control.due.is_some_and(|due| due <= now)
@@ -181,12 +220,15 @@ impl Outbox {
         }
         let line = self.lines.pop_front()?;
         self.paid = Some(self.paid.map_or(now, |paid| paid.max(now)) + self.pace.interval);
-        if self.lines.is_empty()
-            && self.queue.pop_front() == Some(Item::Control)
-            && let Some(control) = &mut self.control
-        {
-            control.due = Some(now + control.wait);
-            control.wait = LONGEST_WAIT.min(control.wait * 2);
+        if self.lines.is_empty() {
+            match (self.queue.pop_front(), &mut self.control) {
+                (Some(Item::Control), Some(control)) => {
+                    control.due = Some(now + control.wait);
+                    control.wait = LONGEST_WAIT.min(control.wait * 2);
+                }
+                (Some(Item::Chat(_)), _) => self.chat_is_sent = true,
+                _ => {}
+            }
         }
         Some(Action::Send(line))
     }
@@ -196,11 +238,14 @@ impl Outbox {
     fn start(&mut self, room: Room) -> Option<Result<(), Action>> {
         let message = match self.queue.front()? {
             Item::Control => &self.control.as_ref()?.message,
-            Item::Once(message) => message,
+            Item::Once(message) | Item::Chat(message) => message,
         };
         let Some(lines) = split(message, room) else {
-            self.queue.pop_front();
-            return Some(Err(Action::TooLong));
+            let action = match self.queue.pop_front() {
+                Some(Item::Chat(_)) => Action::ChatTooLong,
+                _ => Action::TooLong,
+            };
+            return Some(Err(action));
         };
         if self.queue.front() == Some(&Item::Control)
             && let Some(control) = &mut self.control
@@ -485,6 +530,88 @@ mod tests {
         let done = run(&mut outbox, start, 950, 1100);
         assert_eq!(starts(&done), [950, 980, 1040]);
         assert!(done.iter().all(|(_, action)| frame(action).payload[0] == 2));
+    }
+
+    #[test]
+    fn the_last_line_of_chat_is_reported_after_it() {
+        let (mut outbox, start) = (connected(Pace::default()), Instant::now());
+        outbox.send(message(1, 1));
+        outbox.send_chat(message(2, 5));
+        outbox.set_control(message(3, 1));
+        let done = run(&mut outbox, start, 0, 10);
+        let kinds: Vec<_> = done
+            .iter()
+            .map(|(time, action)| match action {
+                Action::Send(_) => (*time, frame(action).payload[0]),
+                Action::ChatSent => (*time, 0),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let expected = [
+            (0, 1),
+            (0, 2),
+            (0, 2),
+            (0, 2),
+            (2, 2),
+            (4, 2),
+            (4, 0),
+            (6, 3),
+        ];
+        assert_eq!(kinds, expected);
+    }
+
+    #[test]
+    fn interrupted_chat_is_reported_only_when_it_is_complete() {
+        let (mut outbox, start) = (connected(Pace::default()), Instant::now());
+        outbox.send_chat(message(1, 12));
+        assert_eq!(run(&mut outbox, start, 0, 2).len(), 5);
+        outbox.set_room(None);
+        assert_eq!(run(&mut outbox, start, 3, 100), []);
+        outbox.set_room(room(48));
+        let mut done = run(&mut outbox, start, 100, 1000);
+        assert_eq!(done.pop(), Some((116, Action::ChatSent)));
+        assert_eq!(indexes(&done), (1..=12).collect::<Vec<u8>>());
+
+        // Lines that become too short in the middle.
+        outbox.set_room(room(96));
+        outbox.send_chat(message(1, 65));
+        assert_eq!(run(&mut outbox, start, 2000, 2000).len(), 4);
+        outbox.set_room(room(48));
+        let done = run(&mut outbox, start, 2001, 3000);
+        assert_eq!(done, [(2001, Action::ChatTooLong)]);
+    }
+
+    #[test]
+    fn another_message_can_start_only_when_nothing_waits_and_the_pace_allows_it() {
+        let (mut outbox, start) = (Outbox::new(Pace::default()), Instant::now());
+        assert_eq!(outbox.free_at(start), None);
+        outbox.set_room(room(48));
+        assert_eq!(outbox.free_at(start), Some(start));
+        outbox.send(message(1, 5));
+        assert_eq!(outbox.free_at(start), None);
+        run(&mut outbox, start, 0, 0);
+        assert_eq!(outbox.free_at(start + seconds(1)), None);
+        run(&mut outbox, start, 2, 2);
+        let next = Some(start + seconds(4));
+        assert_eq!(outbox.free_at(start + seconds(2)), next);
+        assert_eq!(outbox.free_at(start + seconds(4)), next);
+        assert_eq!(outbox.free_at(start + seconds(9)), Some(start + seconds(9)));
+        outbox.set_room(None);
+        assert_eq!(outbox.free_at(start + seconds(9)), None);
+    }
+
+    #[test]
+    fn nothing_is_left_after_clearing() {
+        let (mut outbox, start) = (connected(Pace::default()), Instant::now());
+        outbox.send_chat(message(1, 12));
+        outbox.set_control(message(2, 3));
+        outbox.send(message(3, 3));
+        run(&mut outbox, start, 0, 2);
+        outbox.clear();
+        assert_eq!(outbox.deadline(), None);
+        assert_eq!(run(&mut outbox, start, 3, 10_000), []);
+        // The lines already sent still count.
+        assert_eq!(outbox.free_at(start + seconds(3)), Some(start + seconds(4)));
     }
 
     #[test]

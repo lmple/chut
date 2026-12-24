@@ -1,5 +1,6 @@
 //! The helper process: reads commands, saves changes, then reports them.
 
+use crate::chat::Text;
 use crate::crash;
 use crate::error::{Code, Failure};
 use crate::identity::{self, Fingerprint, Identity};
@@ -8,7 +9,7 @@ use crate::outbox::Pace;
 use crate::panics;
 use crate::pin::{self, Role};
 use crate::protocol::{self, ChatStatus, Command, Event, Line, Lines};
-use crate::session::{Effect, Now, Session};
+use crate::session::{ChatState, Effect, Now, Sent, Session};
 use crate::state_dir::StateDir;
 use crate::store::{Store, StoreError};
 use std::io::{self, BufRead, Write};
@@ -95,6 +96,12 @@ fn emit(output: &mut impl Write, event: &Event) -> Result<(), Ended> {
         .map_err(Ended::Disconnected)?;
     crash::point();
     Ok(())
+}
+
+fn emit_all(output: &mut impl Write, events: impl IntoIterator<Item = Event>) -> Result<(), Ended> {
+    events
+        .into_iter()
+        .try_for_each(|event| emit(output, &event))
 }
 
 fn not_saved(error: impl std::fmt::Display) -> Failure {
@@ -201,6 +208,14 @@ impl Running {
                     self.network.outbox.send(message);
                     None
                 }
+                Effect::SendNothing => {
+                    self.network.outbox.clear();
+                    None
+                }
+                Effect::RefuseChat(reason) => {
+                    emit_all(output, self.network.refuse_all_chat(reason))?;
+                    None
+                }
             };
             if let Some(event) = event {
                 emit(output, &event)?;
@@ -214,10 +229,43 @@ impl Running {
         // First, because something that is too old must not be sent any more.
         let expired = self.session.expire(&mut self.store, now)?;
         self.apply(expired, now, output)?;
-        while let Some(event) = self.network.poll(now.instant) {
-            emit(output, &event)?;
+        loop {
+            while let Some(event) = self.network.poll(now.instant) {
+                emit(output, &event)?;
+            }
+            // Encrypted only now, because until then the session can be replaced (SES-28).
+            let Some((text, room)) = self.network.next_chat(now.instant) else {
+                break;
+            };
+            match self.session.send(&mut self.store, text, room)? {
+                Sent::Message(message) => self.network.send_chat(message),
+                Sent::Waits => break,
+                Sent::TooManyLines => {
+                    emit_all(
+                        output,
+                        self.network.refuse_chat("it needs too many IRC lines"),
+                    )?;
+                }
+                Sent::Failed(failure) => {
+                    emit_all(output, self.network.refuse_chat("it cannot be encrypted"))?;
+                    emit(output, &failure.into())?;
+                }
+            }
         }
-        Ok(())
+        let is_held_back = self.session.chat_state(&self.store)? == ChatState::HeldBack;
+        emit_all(output, self.network.report_waiting_chat(is_held_back))
+    }
+
+    /// Adds chat to the queue. Returns why not, if it is refused.
+    fn add_chat(&mut self, id: u64, text: String) -> Result<Option<Event>, Failure> {
+        let refused = |reason| Ok(Some(Event::chat_status(id, ChatStatus::Refused, reason)));
+        let Some(text) = Text::new(text) else {
+            return refused("it must have 1 to 4096 bytes");
+        };
+        if self.session.chat_state(&self.store)? == ChatState::Impossible {
+            return refused("there is no session. You and your peer must both run start");
+        }
+        Ok(self.network.add_chat(id, text))
     }
 
     /// Carries out a command. Returns whether the helper goes on.
@@ -253,11 +301,10 @@ impl Running {
                 Code::Refused,
                 "replacing the keys of a session is not implemented yet",
             ))],
-            Command::SendChat { id, .. } => vec![Effect::Tell(Event::ChatStatus {
-                id,
-                status: ChatStatus::Refused,
-                reason: "chat is not implemented yet",
-            })],
+            Command::SendChat { id, text } => {
+                let refused = self.add_chat(id, text)?;
+                refused.map(Effect::Tell).into_iter().collect()
+            }
             Command::Shutdown {} => return Ok(false),
         };
         self.apply(effects, now, output)?;

@@ -52,6 +52,10 @@ pub enum Effect {
     Confirmed,
     /// Send this once.
     Once(Vec<u8>),
+    /// Send nothing of all that waits, not even the rest of a message.
+    SendNothing,
+    /// Give up all chat of the user, for this reason.
+    RefuseChat(&'static str),
 }
 
 /// Why something was not done.
@@ -60,6 +64,17 @@ enum Stop {
     Refused(Failure),
     /// The helper must end.
     Fatal(Failure),
+}
+
+/// Whether chat can be sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatState {
+    /// There is no session, and the user has not started one.
+    Impossible,
+    /// A start command is open, and chat has to wait for it.
+    HeldBack,
+    /// There is a session.
+    Possible,
 }
 
 /// What became of a text that was to be sent.
@@ -321,18 +336,25 @@ impl Session {
         if !is_expired {
             return Ok(Vec::new());
         }
-        self.change(store, |mls, saved| {
+        let is_left_without = self.change(store, |mls, saved| {
             delete_start(mls, saved)?;
             saved.starting = false;
-            Ok(())
+            Ok(saved.current.is_none())
         })?;
         let message = "your start command has expired, because your peer has not answered for 12 \
                        weeks. You and your peer must both run start again";
-        Ok(vec![
+        let mut effects = vec![
             Effect::Confirmed,
             Effect::Tell(Event::warning(Code::Expired, message)),
             Effect::Tell(self.status(store)?),
-        ])
+        ];
+        // With the old session, it is sent there.
+        if is_left_without {
+            effects.push(Effect::RefuseChat(
+                "the start has expired without a session",
+            ));
+        }
+        Ok(effects)
     }
 
     /// The user agrees to one new session.
@@ -439,6 +461,18 @@ impl Session {
         })?;
         self.heard = None;
         Ok(vec![Effect::Repeat(welcome)])
+    }
+
+    /// Whether chat can be sent.
+    pub fn chat_state(&self, store: &Store) -> Result<ChatState, Failure> {
+        let saved = self.saved(store)?;
+        Ok(if saved.starting {
+            ChatState::HeldBack
+        } else if saved.current.is_some() {
+            ChatState::Possible
+        } else {
+            ChatState::Impossible
+        })
     }
 
     /// Encrypts one text for the peer. A text that is not sent uses up neither a key nor a
@@ -674,7 +708,12 @@ impl Session {
         self.peer = peer;
         self.heard = None;
         self.ack_sent = None;
-        let mut effects = vec![Effect::Confirmed, pinned];
+        // What waits was meant for the old peer.
+        let mut effects = vec![
+            Effect::SendNothing,
+            Effect::RefuseChat("you have pinned another peer"),
+            pinned,
+        ];
         let after = self.status(store)?;
         if after != before {
             effects.push(Effect::Tell(after));

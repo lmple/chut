@@ -119,8 +119,8 @@ pub enum Event {
         id: u64,
         /// What happened.
         status: ChatStatus,
-        /// Why.
-        reason: &'static str,
+        /// Why, unless it was sent.
+        reason: Option<&'static str>,
     },
     /// A line for the peer, and the only text that may be sent to IRC (API-6).
     SendLine {
@@ -145,6 +145,12 @@ impl From<Failure> for Event {
 }
 
 impl Event {
+    /// What happened to chat.
+    pub fn chat_status(id: u64, status: ChatStatus, reason: &'static str) -> Self {
+        let reason = Some(reason);
+        Self::ChatStatus { id, status, reason }
+    }
+
     /// An error after which the helper goes on.
     pub fn warning(code: Code, message: impl Into<String>) -> Self {
         Self::Error {
@@ -175,6 +181,10 @@ pub enum SessionState {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatStatus {
+    /// It waits. It is reported again when it is sent or refused.
+    Queued,
+    /// All its lines are sent. That does not mean that the peer has got them.
+    Sent,
     /// It was not sent and will not be.
     Refused,
 }
@@ -355,6 +365,20 @@ mod tests {
         assert_eq!(
             json(&Event::Gap { count: 2 }),
             r#"{"type":"gap","count":2}"#
+        );
+        let sent = Event::ChatStatus {
+            id: 1,
+            status: ChatStatus::Sent,
+            reason: None,
+        };
+        assert_eq!(
+            json(&sent),
+            r#"{"type":"chat_status","id":1,"status":"sent","reason":null}"#
+        );
+        let queued = Event::chat_status(1, ChatStatus::Queued, "why");
+        assert_eq!(
+            json(&queued),
+            r#"{"type":"chat_status","id":1,"status":"queued","reason":"why"}"#
         );
         // The debug form can end up in a panic message.
         assert!(!format!("{chat:?}").contains("word"), "{chat:?}");

@@ -1075,7 +1075,8 @@ fn a_new_pin_deletes_everything_of_the_old_peer() {
         assert!(side.file() == before);
 
         let effects = side.pin(stranger);
-        assert_eq!(effects[0], Effect::Confirmed);
+        let dropped = Effect::RefuseChat("you have pinned another peer");
+        assert_eq!(effects[..2], [Effect::SendNothing, dropped]);
         assert_eq!(effects.last(), Some(&none));
         assert_eq!(side.saved(), Saved::default());
         assert_eq!(pin::load(side.dir.path()).unwrap(), Some(stranger));

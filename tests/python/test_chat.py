@@ -420,10 +420,11 @@ def test_offer(weechat: WeeChat, helper: FakeHelper) -> None:
 def test_states_and_updates(weechat: WeeChat, helper: FakeHelper) -> None:
     """Every new state is shown once, in words and in the title."""
     weechat.use(helper)
+    asked = "Starting the session. Both of you must type /chut start, then it takes about a minute"
     shown = {
         "none": "There is no session",
-        "waiting_for_offer": "Waiting for your peer to type /chut start",
-        "offered": "Waiting for your peer to type /chut start",
+        "waiting_for_offer": asked,
+        "offered": asked,
         "welcoming": "Waiting for your peer to confirm the new session",
         "active": "The session is active",
         "updating": "The keys are being replaced",

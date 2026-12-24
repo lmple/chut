@@ -260,7 +260,11 @@ _STATUSES: Final = ("queued", "sent", "refused")
 _ROLES: Final = ("A", "B")
 
 # What a new state is reported as, and its name in the title and the status.
-_ASKED: Final = ("Waiting for your peer to type /chut start", "being started")
+# The script cannot tell whether the peer has started, or whether the lines are still on their way.
+_ASKED: Final = (
+    "Starting the session. Both of you must type /chut start, then it takes about a minute",
+    "being started",
+)
 STATES: Final = {
     "none": ("There is no session", "none"),
     "waiting_for_offer": _ASKED,

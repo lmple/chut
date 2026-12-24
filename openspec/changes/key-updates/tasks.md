@@ -18,10 +18,10 @@ removed once to see that a test fails.
 
 ## 3. Rules
 
-- [ ] 3.1 `rekey` on either side, the answer to a proposal, and what confirms a commit (D2; SES-13, SES-16); verify every scenario, also after a restart
-- [ ] 3.2 Crossing, repeated and late control messages (D5; SES-17, SES-18); verify that ordinary ones cause no report
-- [ ] 3.3 start, expiry and a new pin during an update (D3; SES-11, SES-26); verify each on both sides
-- [ ] 3.4 Add updates to the random test of the rules; verify that both sides still find a common session and that chat is shown at most once
+- [x] 3.1 `rekey` on either side, the answer to a proposal, and what confirms a commit (D2; SES-13, SES-16); verify every scenario, also after a restart
+- [x] 3.2 Crossing, repeated and late control messages (D5; SES-17, SES-18); verify that ordinary ones cause no report
+- [x] 3.3 start, expiry and a new pin during an update (D3; SES-11, SES-26); verify each on both sides
+- [x] 3.4 Add updates to the random test of the rules; verify that both sides still find a common session and that chat is shown at most once
 
 ## 4. Schedule and helper
 

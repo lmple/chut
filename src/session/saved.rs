@@ -118,6 +118,11 @@ impl Saved {
         self.current.replace(session)
     }
 
+    /// Whether chat has to wait for a start command or an update.
+    pub fn holds_chat_back(&self) -> bool {
+        self.starting || self.rekeying.is_some()
+    }
+
     /// A: whether this is the newest offer that was answered.
     pub fn answers(&self, offer: &[u8]) -> bool {
         self.answered_offer.as_deref() == Some(offer)

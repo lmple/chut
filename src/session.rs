@@ -72,7 +72,7 @@ enum Stop {
 pub enum ChatState {
     /// There is no session, and the user has not started one.
     Impossible,
-    /// A start command is open, and chat has to wait for it.
+    /// Chat has to wait for an open start command or an update.
     HeldBack,
     /// There is a session.
     Possible,
@@ -83,7 +83,7 @@ pub enum ChatState {
 pub enum Sent {
     /// Send this once. Its number and key are saved as used.
     Message(Vec<u8>),
-    /// There is no session, or a start command holds chat back. It can be tried again.
+    /// There is no session, or chat is held back. It can be tried again.
     Waits,
     /// It needs more lines than a message can have.
     TooManyLines,
@@ -315,6 +315,7 @@ impl Session {
                 Role::A => SessionState::WaitingForOffer,
                 Role::B => SessionState::Offered,
             },
+            _ if saved.rekeying.is_some() => SessionState::Updating,
             _ if saved.current.is_some() => SessionState::Active,
             _ => SessionState::None,
         };
@@ -325,16 +326,24 @@ impl Session {
         Ok(Event::Session {
             state,
             epoch,
-            chat_paused: saved.starting,
+            chat_paused: saved.holds_chat_back(),
         })
     }
 
     /// What to send after the helper has started.
     pub fn resume(&mut self, store: &mut Store, now: Now) -> Result<Vec<Effect>, Failure> {
-        let mut effects = self.expire(store, now)?;
+        let effects = self.expire(store, now)?;
+        if !effects.is_empty() {
+            return Ok(effects);
+        }
         let saved = self.saved(store)?;
-        effects.extend(saved.control.map(|control| Effect::Repeat(control.message)));
-        Ok(effects)
+        // A start command sets a waiting update aside.
+        let message = if saved.starting {
+            saved.control.map(|control| control.message)
+        } else {
+            saved.rekeying
+        };
+        Ok(message.map(Effect::Repeat).into_iter().collect())
     }
 
     /// Gives up an offer or a Welcome that is too old. To be called before anything is
@@ -347,18 +356,18 @@ impl Session {
         if !is_expired {
             return Ok(Vec::new());
         }
-        let is_left_without = self.change(store, |mls, saved| {
+        let (is_left_without, update) = self.change(store, |mls, saved| {
             delete_start(mls, saved)?;
             saved.starting = false;
-            Ok(saved.current.is_none())
+            Ok((saved.current.is_none(), saved.rekeying.clone()))
         })?;
         let message = "your start command has expired, because your peer has not answered for 12 \
                        weeks. You and your peer must both run start again";
-        let mut effects = vec![
-            Effect::Confirmed,
-            Effect::Tell(Event::warning(Code::Expired, message)),
-            Effect::Tell(self.status(store)?),
-        ];
+        let mut effects = vec![Effect::Confirmed];
+        // The old session goes on, and with it the update that was set aside (SES-26).
+        effects.extend(update.map(Effect::Repeat));
+        effects.push(Effect::Tell(Event::warning(Code::Expired, message)));
+        effects.push(Effect::Tell(self.status(store)?));
         // With the old session, it is sent there.
         if is_left_without {
             effects.push(Effect::RefuseChat(
@@ -409,11 +418,14 @@ impl Session {
                 result => return result,
             }
         }
-        self.change(store, |_, saved| {
+        let sets_update_aside = self.change(store, |_, saved| {
+            let was_open = std::mem::replace(&mut saved.starting, true);
             saved.peer = Some(*peer.fingerprint.as_bytes());
-            saved.starting = true;
-            Ok(())
+            Ok(!was_open && saved.rekeying.is_some())
         })?;
+        if sets_update_aside {
+            effects.push(Effect::Confirmed);
+        }
         Ok(effects)
     }
 
@@ -474,10 +486,46 @@ impl Session {
         Ok(vec![Effect::Repeat(welcome)])
     }
 
+    /// Replaces the keys of the session: on B those of both sides, on A only its own.
+    pub fn rekey(&mut self, store: &mut Store, now: Now) -> Result<Vec<Effect>, Failure> {
+        let mut effects = self.expire(store, now)?;
+        match self.begin_update(store) {
+            Ok(message) => {
+                effects.push(Effect::Repeat(message));
+                effects.push(Effect::Tell(self.status(store)?));
+            }
+            Err(Stop::Refused(failure)) => effects.push(warning(failure)),
+            Err(Stop::Fatal(failure)) => return Err(failure),
+        }
+        Ok(effects)
+    }
+
+    fn begin_update(&self, store: &mut Store) -> Result<Vec<u8>, Stop> {
+        let refused = |reason| Err(Stop::Refused(Failure::new(Code::Refused, reason)));
+        let saved = self.saved(store)?;
+        if saved.starting {
+            return refused("the keys cannot be replaced while your start command is open");
+        }
+        let (Some(peer), Some(session)) = (self.peer, saved.current) else {
+            return refused("there is no session. You and your peer must both run start");
+        };
+        if saved.rekeying.is_some() {
+            return refused("an update of the keys is already in progress");
+        }
+        self.change(store, |mls, saved| {
+            let message = match peer.role {
+                Role::A => mls.commit(session)?,
+                Role::B => mls.propose_update(session)?,
+            };
+            saved.rekeying = Some(message.clone());
+            Ok(message)
+        })
+    }
+
     /// Whether chat can be sent.
     pub fn chat_state(&self, store: &Store) -> Result<ChatState, Failure> {
         let saved = self.saved(store)?;
-        Ok(if saved.starting {
+        Ok(if saved.holds_chat_back() {
             ChatState::HeldBack
         } else if saved.current.is_some() {
             ChatState::Possible
@@ -490,8 +538,9 @@ impl Session {
     /// number, so the peer sees no gap (WIRE-4).
     pub fn send(&self, store: &mut Store, text: &Text, room: Room) -> Result<Sent, Failure> {
         let saved = self.saved(store)?;
-        // Chat in the old session would come after the offer or Welcome (SES-11).
-        let Some(session) = saved.current.filter(|_| !saved.starting) else {
+        // Chat in the old session would come after the offer or Welcome (SES-11), and with new
+        // keys before the peer has them (SES-15).
+        let Some(session) = saved.current.filter(|_| !saved.holds_chat_back()) else {
             return Ok(Sent::Waits);
         };
         let result = self.try_change(store, |mls, saved| {
@@ -548,7 +597,12 @@ impl Session {
             return Ok(self.acknowledge_again(saved, now));
         }
         match mls::read(message)? {
-            Message::Encrypted(encrypted) => self.decrypt(store, peer, *encrypted, hash),
+            Message::Encrypted(encrypted) if encrypted.kind() == Kind::Content => {
+                self.decrypt(store, peer, *encrypted, hash)
+            }
+            Message::Encrypted(encrypted) => {
+                self.update(store, peer, &saved, *encrypted, hash, now)
+            }
             Message::Welcome(welcome) if peer.role == Role::B && saved.starting => {
                 self.join(store, peer, welcome, hash, now)
             }
@@ -571,7 +625,102 @@ impl Session {
         }
     }
 
-    /// B: the peer sends the accepted Welcome again if it did not get our answer.
+    /// Handles a proposal or a commit.
+    fn update(
+        &mut self,
+        store: &mut Store,
+        peer: Peer,
+        saved: &Saved,
+        message: Encrypted,
+        hash: [u8; 32],
+        now: Now,
+    ) -> Result<Vec<Effect>, Stop> {
+        let Some(session) = message.session().filter(|id| saved.current == Some(*id)) else {
+            // A: B already has the new session. Its acknowledgement was lost and comes again.
+            return if saved.next.is_some() && message.session() == saved.next {
+                Ok(Vec::new())
+            } else {
+                Err(Refusal::UnknownSession.into())
+            };
+        };
+        match (peer.role, message.kind()) {
+            (Role::A, Kind::Proposal) | (Role::B, Kind::Commit) => {}
+            _ => {
+                let reason = "updates are committed or proposed by your side only";
+                return Err(Refusal::Invalid(reason).into());
+            }
+        }
+        // The peer sends it until it knows better, so late ones are normal (SES-11, SES-18).
+        // Anyone can change the epoch, but only in a message that is dropped for it.
+        let epoch = self.read(store, |mls| mls.epoch(session))?;
+        if saved.starting || message.epoch() < epoch {
+            return Ok(Vec::new());
+        }
+        match peer.role {
+            Role::A => self.commit(store, peer, message, epoch),
+            Role::B => self.apply(store, peer, session, message, hash, now),
+        }
+    }
+
+    /// A: answers a proposal of B.
+    fn commit(
+        &self,
+        store: &mut Store,
+        peer: Peer,
+        proposal: Encrypted,
+        epoch: u64,
+    ) -> Result<Vec<Effect>, Stop> {
+        self.change(store, |mls, saved| {
+            let commit = mls.commit_update(proposal, peer.fingerprint)?;
+            let mut effects = Vec::new();
+            // B has made the proposal with the keys of the commit that was waiting.
+            if saved.rekeying.replace(commit.clone()).is_some() {
+                effects.push(Effect::Confirmed);
+                effects.push(Effect::Tell(Event::Updated { epoch }));
+            }
+            effects.push(Effect::Repeat(commit));
+            Ok(effects)
+        })
+    }
+
+    /// B: applies a commit of A.
+    fn apply(
+        &mut self,
+        store: &mut Store,
+        peer: Peer,
+        session: SessionId,
+        commit: Encrypted,
+        hash: [u8; 32],
+        now: Now,
+    ) -> Result<Vec<Effect>, Stop> {
+        let effects = self.change(store, |mls, saved| {
+            let has_proposal = mls.apply(commit, peer.fingerprint)?;
+            let epoch = mls.epoch(session)?;
+            // Afterwards B may not be able to encrypt.
+            let ack = mls.acknowledge(session)?;
+            saved.accepted = Some(hash);
+            saved.ack = Some(ack.clone());
+            if has_proposal {
+                saved.rekeyed = Some(now.date);
+            }
+            let was_waiting = saved.rekeying.take().is_some();
+            // A committed on its own before it saw the proposal, which is of no use now.
+            let again = (was_waiting && !has_proposal)
+                .then(|| mls.propose_update(session))
+                .transpose()?;
+            saved.rekeying.clone_from(&again);
+            let confirmed = was_waiting.then_some(Effect::Confirmed);
+            let mut effects: Vec<Effect> = confirmed.into_iter().collect();
+            effects.push(Effect::Once(ack));
+            effects.push(Effect::Tell(Event::Updated { epoch }));
+            effects.extend(again.map(Effect::Repeat));
+            Ok(effects)
+        })?;
+        self.ack_sent = Some(now.instant);
+        Ok(effects)
+    }
+
+    /// B: the peer sends the accepted Welcome or commit again if it did not get our answer.
     fn acknowledge_again(&mut self, saved: Saved, now: Now) -> Vec<Effect> {
         let is_early = self
             .ack_sent
@@ -662,6 +811,7 @@ impl Session {
             if !confirms && saved.current != Some(session) {
                 return Err(Refusal::UnknownSession.into());
             }
+            let epoch = message.epoch();
             let content = mls.decrypt(message)?;
             // Only the peer can have sent it, so from here on its key counts as used, even
             // if the content is wrong.
@@ -677,6 +827,18 @@ impl Session {
                 saved.answered_offer = None;
                 saved.accepted = Some(hash);
                 effects.push(Effect::Confirmed);
+            } else if peer.role == Role::A
+                && saved.rekeying.is_some()
+                // Late chat of the epoch before does not show that B has the commit.
+                && epoch == mls.epoch(session)?
+            {
+                saved.rekeying = None;
+                saved.accepted = Some(hash);
+                // While a start command is open, something else is being sent.
+                if !saved.starting {
+                    effects.push(Effect::Confirmed);
+                }
+                effects.push(Effect::Tell(Event::Updated { epoch }));
             }
             match content {
                 Content::Acknowledgement if peer.role == Role::A => saved.accepted = Some(hash),

@@ -5,6 +5,8 @@ use proptest::prelude::*;
 use std::fs;
 use tempfile::TempDir;
 
+mod updates;
+
 const T: u64 = 2_000_000_000;
 const HOUR: u64 = 3600;
 const PSK_1: &str = "00112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef";
@@ -125,8 +127,12 @@ impl Side {
                 chat_paused,
             } => {
                 let saved = self.saved();
-                assert_eq!(epoch, saved.current.map(|_| 1));
-                assert_eq!(chat_paused, saved.starting);
+                let expected = saved.current.map(|session| {
+                    let epoch = self.session.read(&self.store, |mls| mls.epoch(session));
+                    epoch.unwrap_or_else(|stop| panic!("{}", Failure::from(stop)))
+                });
+                assert_eq!(epoch, expected);
+                assert_eq!(chat_paused, saved.starting || saved.rekeying.is_some());
                 state
             }
             other => panic!("{other:?}"),
@@ -1342,6 +1348,7 @@ enum Step {
     /// The same, with one bit changed.
     Damage(bool, prop::sample::Index, prop::sample::Index),
     Chat(bool),
+    Rekey(bool),
     Crash(bool),
     Lose(bool),
     Clock(bool, i64),
@@ -1364,6 +1371,7 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
         12 => (side(), index()).prop_map(|(side, message)| Step::Deliver(side, message)),
         1 => (side(), index(), index()).prop_map(|(side, message, at)| Step::Damage(side, message, at)),
         6 => side().prop_map(Step::Chat),
+        4 => side().prop_map(Step::Rekey),
         1 => side().prop_map(Step::Crash),
         1 => side().prop_map(Step::Lose),
         1 => (side(), clock).prop_map(|(side, by)| Step::Clock(side, by)),
@@ -1387,7 +1395,7 @@ proptest! {
     /// Whatever happens, neither side installs more sessions than its user has started,
     /// the state stays consistent (which every step checks), and both sides find a common
     /// session once clocks and keys are right and both users start again. Chat is shown at
-    /// most once, only to the other side, and never sent while a start is open.
+    /// most once, only to the other side, and never sent while a start or an update is open.
     #[test]
     fn any_order_of_events_keeps_the_rules(steps in steps()) {
         let (mut a, mut b) = pair();
@@ -1407,6 +1415,7 @@ proptest! {
             | Step::Deliver(is_a, _)
             | Step::Damage(is_a, ..)
             | Step::Chat(is_a)
+            | Step::Rekey(is_a)
             | Step::Crash(is_a)
             | Step::Lose(is_a)
             | Step::Clock(is_a, _)
@@ -1434,7 +1443,9 @@ proptest! {
                 Step::Deliver(..) | Step::Damage(..) => Vec::new(),
                 Step::Chat(_) => {
                     let text = said.iter().map(Vec::len).sum::<usize>().to_string();
-                    let may_send = before.current.is_some() && !before.starting;
+                    let may_send = before.current.is_some()
+                        && !before.starting
+                        && before.rekeying.is_none();
                     match side.send(&text, None) {
                         Sent::Message(message) => {
                             prop_assert!(may_send);
@@ -1444,6 +1455,16 @@ proptest! {
                         other => prop_assert!(!may_send && other == Sent::Waits),
                     }
                     Vec::new()
+                }
+                Step::Rekey(_) => {
+                    let effects = side.rekey();
+                    let after = side.saved();
+                    if told(&effects).contains(&Code::Refused) {
+                        prop_assert_eq!(after.rekeying, before.rekeying);
+                    } else {
+                        prop_assert!(before.rekeying.is_none() && after.rekeying.is_some());
+                    }
+                    effects
                 }
                 Step::Crash(_) => side.reopen(),
                 Step::Lose(_) => {
@@ -1472,6 +1493,12 @@ proptest! {
                 seen[usize::from(is_a)].push(text);
             }
             sent.extend(messages(&effects));
+            // A is at most one epoch ahead, and B never.
+            if a.saved().current.is_some() && a.saved().current == b.saved().current {
+                let lead = a.epoch().checked_sub(b.epoch());
+                prop_assert!(lead.is_some_and(|lead| lead <= 1), "{:?}", lead);
+                prop_assert!(lead == Some(0) || a.saved().rekeying.is_some());
+            }
         }
 
         // Returns what A was told about the messages that it refused.
@@ -1520,6 +1547,17 @@ proptest! {
         assert_connected(&a, &b);
         prop_assert_eq!(b.receive(&a.say("to b")), [chat(1, "to b", false)]);
         prop_assert_eq!(a.receive(&b.say("to a")), [chat(1, "to a", false)]);
+        updates::update(&mut a, &mut b);
+        updates::assert_updated(&mut a, &mut b, 2);
+    }
+
+    /// Two sides with a session ask for updates and chat, and any message that was ever sent
+    /// may arrive again, late or never. In the end one round of what waits is enough.
+    #[test]
+    fn updates_in_any_order_end_in_the_same_epoch(
+        steps in prop::collection::vec((any::<bool>(), 0..10_u8, any::<prop::sample::Index>()), 1..60),
+    ) {
+        updates::in_any_order(steps)?;
     }
 
     /// Chat arrives in any order, repeated or not at all, and the receiver restarts now and

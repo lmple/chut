@@ -99,6 +99,11 @@ pub enum Event {
         /// Whether chat is queued instead of sent.
         chat_paused: bool,
     },
+    /// An update of the keys is complete (API-12).
+    Updated {
+        /// The new epoch.
+        epoch: u64,
+    },
     /// Chat of the peer.
     Chat {
         /// Its place among all chat of the peer in this session, from 1.
@@ -175,6 +180,8 @@ pub enum SessionState {
     Welcoming,
     /// There is a session.
     Active,
+    /// There is a session, whose keys are being replaced.
+    Updating,
 }
 
 /// What happened to chat (API-7).
@@ -348,6 +355,24 @@ mod tests {
         ] {
             assert_eq!(command(json), Some(expected), "{json}");
         }
+    }
+
+    #[test]
+    fn update_events_have_the_form_that_the_script_expects() {
+        let json = |event: &Event| serde_json::to_string(event).unwrap();
+        assert_eq!(
+            json(&Event::Updated { epoch: 2 }),
+            r#"{"type":"updated","epoch":2}"#
+        );
+        let updating = Event::Session {
+            state: SessionState::Updating,
+            epoch: Some(1),
+            chat_paused: true,
+        };
+        assert_eq!(
+            json(&updating),
+            r#"{"type":"session","state":"updating","epoch":1,"chat_paused":true}"#
+        );
     }
 
     #[test]

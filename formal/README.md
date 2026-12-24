@@ -8,7 +8,7 @@ it is built this way, is in D9 to D11 of
 start command are in D9 and D11 of
 `openspec/changes/archive/2026-12-23-session-start/design.md`, and the chat queue in D9 of
 `openspec/changes/archive/2026-12-24-chat/design.md`. What this model has to do with key updates
-in the code is in D9 of `openspec/changes/key-updates/design.md`.
+in the code is in D9 of `openspec/changes/archive/2026-12-24-key-updates/design.md`.
 
 | File | Content |
 |---|---|

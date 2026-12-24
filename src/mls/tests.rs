@@ -1,4 +1,5 @@
 use super::*;
+use crate::frame::{self, Room};
 use crate::store::{FILE, Store};
 use openmls::prelude::{
     ApplicationIdExtension, Extension, ExtensionType, Extensions, GroupContext,
@@ -6,6 +7,8 @@ use openmls::prelude::{
 };
 use proptest::prelude::*;
 use std::fs;
+use std::mem;
+use std::ops::RangeInclusive;
 use tempfile::TempDir;
 
 const NOW: u64 = 2_000_000_000;
@@ -96,7 +99,7 @@ impl Side {
 fn refusal<T>(result: Result<T, Error>) -> Result<T, Refusal> {
     result.map_err(|error| match error {
         Error::Refused(refusal) => refusal,
-        Error::Failed(error) => panic!("{error}"),
+        Error::NotEncrypted(error) | Error::Failed(error) => panic!("{error}"),
     })
 }
 
@@ -577,10 +580,182 @@ fn only_the_exact_acknowledgement_is_one() {
     let (mut a, mut b, id) = session(None);
     for content in [&[][..], &[0], &[2], &[1, 0], &[1, 1], b"text"] {
         let message = encrypt(&mut b, id, content);
-        assert_eq!(a.decrypt(&message), Ok(Content::Unknown), "{content:?}");
+        let result = a.decrypt(&message).unwrap();
+        assert!(
+            matches!(result, Content::Invalid(_)),
+            "{content:?}: {result:?}"
+        );
     }
     let message = encrypt(&mut b, id, &[1]);
     assert_eq!(a.decrypt(&message), Ok(Content::Acknowledgement));
+}
+
+fn text(text: &str) -> Text {
+    Text::new(text.to_owned()).unwrap()
+}
+
+/// Encrypts chat with these numbers, all in one transaction.
+fn chat(side: &mut Side, session: SessionId, numbers: RangeInclusive<u64>) -> Vec<Vec<u8>> {
+    side.run(|mls| {
+        numbers
+            .map(|number| mls.encrypt_chat(session, number, &text("hi")))
+            .collect()
+    })
+    .unwrap()
+}
+
+fn number(content: Result<Content, Refusal>) -> Result<u64, Refusal> {
+    content.map(|content| match content {
+        Content::Chat { number, .. } => number,
+        content => panic!("{content:?}"),
+    })
+}
+
+#[test]
+fn chat_arrives_as_it_was_sent() {
+    let (mut a, mut b, id) = session(None);
+    let long = "é".repeat(2048);
+    for (number, said) in [(1, "hi"), (2, " \r\n\0"), (u64::MAX, &long)] {
+        let text = text(said);
+        let message = a.run(|mls| mls.encrypt_chat(id, number, &text)).unwrap();
+        assert_eq!(b.decrypt(&message), Ok(Content::Chat { number, text }));
+        let text = self::text(said);
+        let message = b.run(|mls| mls.encrypt_chat(id, number, &text)).unwrap();
+        assert_eq!(a.decrypt(&message), Ok(Content::Chat { number, text }));
+    }
+}
+
+/// The form is also what another program would have to send (WIRE-10).
+#[test]
+fn chat_has_a_fixed_form() {
+    let (mut a, mut b, id) = session(None);
+    let message = encrypt(&mut b, id, b"\x02\0\0\0\0\0\0\x01\x02hi");
+    let expected = Content::Chat {
+        number: 258,
+        text: text("hi"),
+    };
+    assert_eq!(a.decrypt(&message), Ok(expected));
+}
+
+#[test]
+fn chat_with_one_thing_wrong_is_refused_without_its_content() {
+    let (mut a, mut b, id) = session(None);
+    let number = [0, 0, 0, 0, 0, 0, 0, 1];
+    let chat = |number: &[u8], text: &[u8]| [&[2], number, text].concat();
+    let too_long = b"secretword".repeat(410);
+    let cases: [(Vec<u8>, &str); 9] = [
+        (chat(&[], b""), "chat has no complete number"),
+        (chat(&number[1..], b""), "chat has no complete number"),
+        (chat(&[0; 8], b"secretword"), "chat has the number 0"),
+        (chat(&number, b""), "chat is empty or too long"),
+        (
+            chat(&number, &too_long[..4097]),
+            "chat is empty or too long",
+        ),
+        (chat(&number, b"secretword\xff"), "chat is not UTF-8"),
+        // The first half of a character.
+        (chat(&number, b"secretword\xc3"), "chat is not UTF-8"),
+        (
+            b"\x01secretword".to_vec(),
+            "an acknowledgement says something else",
+        ),
+        (
+            b"secretword".to_vec(),
+            "this version of chut does not know its kind",
+        ),
+    ];
+    for (content, reason) in cases {
+        let message = encrypt(&mut b, id, &content);
+        let length = content.len();
+        let refusal = Refusal::Content { reason, length };
+        assert_eq!(a.decrypt(&message), Ok(Content::Invalid(refusal)));
+        assert_eq!(refusal.code(), Code::RejectedMessage);
+        let report = refusal.to_string();
+        assert!(report.contains(&format!("({length} bytes)")), "{report}");
+        assert!(!report.contains("secretword"), "{report}");
+    }
+}
+
+#[test]
+fn up_to_64_messages_behind_the_newest_are_accepted() {
+    // B has made its group from the Welcome, so each side has its own settings.
+    let (mut from, mut to, id) = session(None);
+    for _ in 0..2 {
+        for (at, message) in chat(&mut from, id, 1..=65).iter().enumerate().rev() {
+            assert_eq!(number(to.decrypt(message)), Ok(at as u64 + 1));
+        }
+        let messages = chat(&mut from, id, 66..=131);
+        let (oldest, others) = messages.split_first().unwrap();
+        for message in others.iter().rev() {
+            assert!(to.decrypt(message).is_ok());
+        }
+        let before = to.file();
+        let why = Refusal::Invalid("it cannot be decrypted, or it arrived before");
+        for message in &messages {
+            assert_eq!(to.decrypt(message), Err(why));
+        }
+        assert_eq!(to.decrypt(oldest), Err(why));
+        assert_eq!(to.file(), before);
+        mem::swap(&mut from, &mut to);
+    }
+}
+
+#[test]
+fn up_to_1000_messages_may_be_missing() {
+    let (mut from, mut to, id) = session(None);
+    for _ in 0..2 {
+        let messages = chat(&mut from, id, 1..=1002);
+        let before = to.file();
+        // 1001 are missing before the last one.
+        assert_eq!(to.decrypt(&messages[1001]), Err(Refusal::TooManyLost));
+        assert_eq!(to.file(), before);
+        assert_eq!(number(to.decrypt(&messages[1000])), Ok(1001));
+        assert_eq!(number(to.decrypt(&messages[1001])), Ok(1002));
+        mem::swap(&mut from, &mut to);
+    }
+    let message = Refusal::TooManyLost.to_string();
+    assert!(message.contains("both run start"), "{message}");
+}
+
+/// The lengths of messages, as in D5 of the change chat.
+#[test]
+fn the_length_shows_a_text_only_in_steps_of_64_bytes() {
+    // Before the encrypted part: version, format, session, epoch, kind, two lengths, the
+    // encrypted sender and one more length.
+    const BEFORE: usize = 62;
+    let (mut a, mut b, id) = session(None);
+    for side in [&mut a, &mut b] {
+        let ack = side.run(|mls| mls.acknowledge(id)).unwrap();
+        assert_eq!(ack.len(), 190);
+        let length = |side: &mut Side, bytes: usize| {
+            let text = text(&"a".repeat(bytes));
+            side.run(|mls| mls.encrypt_chat(id, 1, &text))
+                .unwrap()
+                .len()
+        };
+        for bytes in 1..=300 {
+            let length = length(side, bytes);
+            assert_eq!((length - BEFORE) % 64, 0, "{bytes}");
+            assert!(length >= bytes, "{bytes}");
+        }
+        for (bytes, expected) in [(1, 190), (36, 190), (37, 254), (99, 254), (100, 318)] {
+            assert_eq!(length(side, bytes), expected, "{bytes}");
+        }
+        assert_eq!(length(side, 4096), 4286);
+    }
+}
+
+#[test]
+fn ordinary_text_fits_in_one_line() {
+    let (mut a, _, id) = session(None);
+    // The longest prefix is assumed.
+    let room = Room::new(None, "nine_char").unwrap();
+    let mut lines = |bytes: usize| {
+        let text = text(&"a".repeat(bytes));
+        let message = a.run(|mls| mls.encrypt_chat(id, 1, &text)).unwrap();
+        frame::split(&message, room).unwrap().len()
+    };
+    assert_eq!([1, 90, 99, 100, 4096].map(&mut lines), [1, 1, 1, 2, 17]);
 }
 
 #[test]

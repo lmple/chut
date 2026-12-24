@@ -16,7 +16,7 @@ pub const FILE: &str = "session.db";
 
 /// Marks a database as ours: "chut" in ASCII.
 const APPLICATION_ID: u32 = 0x6368_7574;
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 const SCHEMA: &str = "
     CREATE TABLE helper (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -48,8 +48,13 @@ const SCHEMA: &str = "
         accepted BLOB CHECK (length(accepted) = 32),
         -- B: the acknowledgement, exactly as sent.
         ack BLOB,
+        -- The number of the last chat message sent in the current session, and the highest
+        -- one received. 0 if there was none.
+        chat_sent INTEGER NOT NULL DEFAULT 0,
+        chat_received INTEGER NOT NULL DEFAULT 0,
         CHECK ((control IS NULL) = (control_date IS NULL)),
-        CHECK (next IS NULL OR control IS NOT NULL)
+        CHECK (next IS NULL OR control IS NOT NULL),
+        CHECK (current IS NOT NULL OR (chat_sent = 0 AND chat_received = 0))
     ) STRICT;
     INSERT INTO session (id, starting) VALUES (1, 0);
 ";
@@ -230,16 +235,15 @@ fn check_header(path: &Path) -> Result<(), StoreError> {
     if header.get(68..72) != Some(&APPLICATION_ID.to_be_bytes()) {
         return Err(StoreError::Damaged("it belongs to another program"));
     }
-    if header.get(60..64) == Some(&1_u32.to_be_bytes()) {
-        return Err(StoreError::Damaged(
-            "an earlier version of chut made it, and it holds no session. Delete it; your \
-             identity and pin stay valid",
-        ));
+    let version = header.get(60..64).and_then(<[u8]>::first_chunk);
+    match version.copied().map(u32::from_be_bytes) {
+        Some(SCHEMA_VERSION) => Ok(()),
+        Some(1..SCHEMA_VERSION) => Err(StoreError::Damaged(
+            "an earlier version of chut made it, and this one cannot use it. Delete it, and \
+             then you and your peer must both run start. Your identity and pin stay valid",
+        )),
+        _ => Err(StoreError::Damaged("its version is unknown")),
     }
-    if header.get(60..64) != Some(&SCHEMA_VERSION.to_be_bytes()) {
-        return Err(StoreError::Damaged("its version is unknown"));
-    }
-    Ok(())
 }
 
 fn connect(path: &Path) -> Result<Connection, rusqlite::Error> {
@@ -418,13 +422,16 @@ mod tests {
         assert_damaged("second page overwritten", &wrecked);
 
         let mut newer = good.clone();
-        newer[63] = 3;
+        newer[63] = 4;
         assert_damaged("newer version", &newer);
 
-        let mut older = good.clone();
-        older[63] = 1;
-        let message = assert_damaged("older version", &older);
-        assert!(message.contains("Delete it"), "{message}");
+        for version in [1, 2] {
+            let mut older = good.clone();
+            older[63] = version;
+            let message = assert_damaged("older version", &older);
+            assert!(message.contains("Delete it"), "{message}");
+            assert!(message.contains("both run start"), "{message}");
+        }
 
         let mut unreadable = good.clone();
         unreadable[47] = 0xff;

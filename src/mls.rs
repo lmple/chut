@@ -3,20 +3,23 @@
 //! Everything works inside the caller's transaction. After an error the caller must
 //! roll it back, because OpenMLS may have changed something already.
 
+use crate::chat::Text;
 use crate::error::Code;
 use crate::identity::{Fingerprint, Identity};
 use crate::psk::Psk;
 use crate::store::Json;
+use openmls::framing::errors::MessageDecryptionError;
 use openmls::group::{JoinBuilder, LeafNodeLifetimePolicy, ProcessedWelcome};
 use openmls::messages::group_info::GroupInfoError;
 use openmls::prelude::tls_codec::{DeserializeBytes, Serialize as _};
 use openmls::prelude::{
-    BasicCredential, Capabilities, Ciphersuite, CreationFromExternalError, Credential,
-    CredentialType, CredentialWithKey, Extension, GroupId, KeyPackage, KeyPackageIn, KeyPackageRef,
-    LeafNode, Lifetime, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn,
-    MlsMessageIn, MlsMessageOut, OpenMlsProvider, OpenMlsRand, PURE_CIPHERTEXT_WIRE_FORMAT_POLICY,
-    PreSharedKeyId, ProcessMessageError, ProcessedMessageContent, ProtocolMessage, ProtocolVersion,
-    Psk as PskId, SenderRatchetConfiguration, SignatureScheme, Welcome, WelcomeError,
+    BasicCredential, Capabilities, Ciphersuite, CreateMessageError, CreationFromExternalError,
+    Credential, CredentialType, CredentialWithKey, Extension, GroupId, KeyPackage, KeyPackageIn,
+    KeyPackageRef, LeafNode, Lifetime, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig,
+    MlsMessageBodyIn, MlsMessageIn, MlsMessageOut, OpenMlsProvider, OpenMlsRand,
+    PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, PreSharedKeyId, ProcessMessageError,
+    ProcessedMessageContent, ProtocolMessage, ProtocolVersion, Psk as PskId,
+    SenderRatchetConfiguration, SignatureScheme, ValidationError, Welcome, WelcomeError,
 };
 use openmls::schedule::errors::PskError;
 use openmls::storage::StorageProvider;
@@ -67,6 +70,15 @@ pub enum Refusal {
     Ahead(u64),
     /// It belongs to no session of ours.
     UnknownSession,
+    /// It skips more messages than the keys can be calculated for.
+    TooManyLost,
+    /// It is really from the peer, but its content is wrong.
+    Content {
+        /// What is wrong.
+        reason: &'static str,
+        /// How many bytes the content has.
+        length: usize,
+    },
     /// Anything else that is wrong with it.
     Invalid(&'static str),
 }
@@ -79,7 +91,11 @@ impl Refusal {
             Self::Unpinned(_) => Code::UnpinnedIdentity,
             Self::Psk(_) => Code::PskMismatch,
             Self::UnknownSession => Code::UnknownSession,
-            Self::Expired | Self::Ahead(_) | Self::Invalid(_) => Code::RejectedMessage,
+            Self::Expired
+            | Self::Ahead(_)
+            | Self::TooManyLost
+            | Self::Content { .. }
+            | Self::Invalid(_) => Code::RejectedMessage,
         }
     }
 }
@@ -119,6 +135,15 @@ impl fmt::Display for Refusal {
                 "a message arrived for a session that does not exist here. If messages do not \
                  get through, you and your peer must both run start",
             ),
+            Self::TooManyLost => write!(
+                formatter,
+                "more than {MAX_SKIPPED} messages in a row were lost, so new ones cannot be \
+                 read. You and your peer must both run start"
+            ),
+            Self::Content { reason, length } => write!(
+                formatter,
+                "a message was refused: {reason} ({length} bytes)"
+            ),
             Self::Invalid(reason) => write!(formatter, "a message was refused: {reason}"),
         }
     }
@@ -129,6 +154,8 @@ impl fmt::Display for Refusal {
 pub enum Error {
     /// The received message is not acceptable.
     Refused(Refusal),
+    /// OpenMLS does not encrypt in the present state of the session.
+    NotEncrypted(String),
     /// The state could not be read or changed.
     Failed(String),
 }
@@ -218,24 +245,50 @@ impl Offer {
     }
 }
 
-/// What an encrypted message says (D6 of the change session-start).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What an encrypted message says (WIRE-10).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
     /// B has the session.
     Acknowledgement,
-    /// A kind that this version of chut does not know.
-    Unknown,
+    /// Chat of the peer.
+    Chat {
+        /// Its place among all chat of the peer in this session, from 1.
+        number: u64,
+        /// The chat.
+        text: Text,
+    },
+    /// The peer sent something that is not valid, and nobody else can have done it.
+    Invalid(Refusal),
 }
 
 impl Content {
-    const ACKNOWLEDGEMENT: &[u8] = &[1];
+    const ACKNOWLEDGEMENT: u8 = 1;
+    const CHAT: u8 = 2;
 
     fn parse(bytes: &[u8]) -> Self {
-        if bytes == Self::ACKNOWLEDGEMENT {
-            Self::Acknowledgement
-        } else {
-            Self::Unknown
+        match bytes {
+            [Self::ACKNOWLEDGEMENT] => Ok(Self::Acknowledgement),
+            [Self::ACKNOWLEDGEMENT, ..] => Err("an acknowledgement says something else"),
+            [Self::CHAT, chat @ ..] => Self::parse_chat(chat),
+            _ => Err("this version of chut does not know its kind"),
         }
+        .unwrap_or_else(|reason| {
+            let length = bytes.len();
+            Self::Invalid(Refusal::Content { reason, length })
+        })
+    }
+
+    fn parse_chat(bytes: &[u8]) -> Result<Self, &'static str> {
+        let (number, text) = bytes
+            .split_first_chunk()
+            .ok_or("chat has no complete number")?;
+        let number = u64::from_be_bytes(*number);
+        if number == 0 {
+            return Err("chat has the number 0");
+        }
+        let text = str::from_utf8(text).map_err(|_| "chat is not UTF-8")?;
+        let text = Text::new(text.to_owned()).ok_or("chat is empty or too long")?;
+        Ok(Self::Chat { number, text })
     }
 }
 
@@ -311,10 +364,21 @@ fn capabilities() -> Capabilities {
         .build()
 }
 
+/// The encrypted part of a message is a multiple of this, in bytes (WIRE-11).
+const PADDING: usize = 64;
+
+/// How many messages of the peer may be missing before one that is accepted (SES-19).
+const MAX_SKIPPED: u32 = 1000;
+
+/// OpenMLS does not export the type of this error, so only its text tells it from others.
+/// A change of the text would make a test fail.
+const TOO_MANY_SKIPPED: &str = "Generation is too far in the future to be processed.";
+
 /// Late messages up to 64 behind the newest are accepted, and at most 1000 may be missing
 /// (SES-19).
 fn window() -> SenderRatchetConfiguration {
-    SenderRatchetConfiguration::new(64, 1000)
+    // OpenMLS counts the newest message too.
+    SenderRatchetConfiguration::new(65, MAX_SKIPPED)
 }
 
 /// What OpenMLS needs from its surroundings.
@@ -473,6 +537,7 @@ impl<'a> Mls<'a> {
             .use_ratchet_tree_extension(true)
             .max_past_epochs(1)
             .sender_ratchet_configuration(window())
+            .padding_size(PADDING)
             .build();
         let mut group = MlsGroup::new_with_group_id(
             &self.provider,
@@ -525,6 +590,7 @@ impl<'a> Mls<'a> {
             .use_ratchet_tree_extension(true)
             .max_past_epochs(1)
             .sender_ratchet_configuration(window())
+            .padding_size(PADDING)
             .build();
         let psk_id = psk.map(|psk| self.save_psk(psk)).transpose()?;
         let refused = |error| refused_welcome(error, psk.is_some());
@@ -601,7 +667,23 @@ impl<'a> Mls<'a> {
 
     /// B: makes the answer to a Welcome.
     pub fn acknowledge(&self, session: SessionId) -> Result<Vec<u8>, Error> {
-        self.encrypt(session, Content::ACKNOWLEDGEMENT)
+        self.encrypt(session, &[Content::ACKNOWLEDGEMENT])
+    }
+
+    /// Encrypts chat. Each number may be used only once in a session, from 1.
+    pub fn encrypt_chat(
+        &self,
+        session: SessionId,
+        number: u64,
+        text: &Text,
+    ) -> Result<Vec<u8>, Error> {
+        let content = [
+            &[Content::CHAT],
+            number.to_be_bytes().as_slice(),
+            text.as_str().as_bytes(),
+        ]
+        .concat();
+        self.encrypt(session, &content)
     }
 
     /// Encrypts a message of ours in the session.
@@ -609,7 +691,14 @@ impl<'a> Mls<'a> {
         self.load(session)?
             .ok_or_else(|| failed("the session is not saved"))?
             .create_message(&self.provider, &self.signer, content)
-            .map_err(failed)?
+            .map_err(|error| match error {
+                CreateMessageError::GroupStateError(error) => {
+                    Error::NotEncrypted(error.to_string())
+                }
+                // OpenMLS also reports a failed write to the database in this way, and
+                // after that nothing may go on (ERR-4).
+                error @ CreateMessageError::LibraryError(_) => failed(error),
+            })?
             .tls_serialize_detached()
             .map_err(failed)
     }
@@ -623,6 +712,9 @@ impl<'a> Mls<'a> {
                 .process_message(&self.provider, message.0)
                 .map_err(|error| match error {
                     ProcessMessageError::StorageError(error) => failed(error),
+                    ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(
+                        MessageDecryptionError::SecretTreeError(error),
+                    )) if error.to_string() == TOO_MANY_SKIPPED => Refusal::TooManyLost.into(),
                     _ => Refusal::Invalid("it cannot be decrypted, or it arrived before").into(),
                 })?;
         match message.into_content() {

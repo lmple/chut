@@ -11,10 +11,10 @@ removed once to see that a test fails.
 
 ## 2. MLS and database
 
-- [ ] 2.1 Read and write the content of chat (D5; WIRE-4, WIRE-10); verify the limits and every invalid form
-- [ ] 2.2 Correct the window to 65 and give too many lost messages their own refusal (D8; SES-19); verify 65 and 66 messages in reverse order, and 1000 and 1001 lost ones
-- [ ] 2.3 Pad to 64 bytes (WIRE-11); verify the lengths and lines in D5, and correct the table if they differ
-- [ ] 2.4 Add the two columns with schema version 3 (D6); verify that a version 2 file is refused with a hint and unchanged, and that the numbers must fit the row
+- [x] 2.1 Read and write the content of chat (D5; WIRE-4, WIRE-10); verify the limits and every invalid form
+- [x] 2.2 Correct the window to 65 and give too many lost messages their own refusal (D8; SES-19); verify 65 and 66 messages in reverse order, and 1000 and 1001 lost ones
+- [x] 2.3 Pad to 64 bytes (WIRE-11); verify the lengths and lines in D5, and correct the table if they differ
+- [x] 2.4 Add the two columns with schema version 3 (D6); verify that a version 2 file is refused with a hint and unchanged, and that the numbers must fit the row
 
 ## 3. Rules
 

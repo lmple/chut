@@ -64,6 +64,10 @@ impl From<mls::Error> for Stop {
     fn from(error: mls::Error) -> Self {
         match error {
             mls::Error::Refused(refusal) => refusal.into(),
+            mls::Error::NotEncrypted(error) => Self::Refused(Failure::new(
+                Code::Refused,
+                format!("a message cannot be encrypted: {error}"),
+            )),
             mls::Error::Failed(error) => Self::Fatal(not_saved(error)),
         }
     }
@@ -550,7 +554,7 @@ impl Session {
                 saved.control = None;
                 saved.psk_used = None;
                 saved.answered_offer = None;
-            } else if (peer.role, content) != (Role::A, Content::Acknowledgement) {
+            } else if peer.role != Role::A || content != Content::Acknowledgement {
                 return Err(UNKNOWN.into());
             }
             saved.accepted = Some(hash);
@@ -558,7 +562,7 @@ impl Session {
             if confirms {
                 effects.push(Effect::Confirmed);
             }
-            if content == Content::Unknown {
+            if content != Content::Acknowledgement {
                 effects.push(Effect::Refuse(Failure::new(UNKNOWN.code(), UNKNOWN)));
             }
             Ok(effects)

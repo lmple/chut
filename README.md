@@ -120,8 +120,9 @@ and read messages for as long as the copied keys are valid.
 ## Checks
 
 Needs Java, [OpenSpec](https://github.com/Fission-AI/OpenSpec), `cargo-audit`
-(Arch: `pacman -S cargo-audit`), the crates from `cargo fetch --locked`, and TLC,
-which goes in `tools/`:
+(Arch: `pacman -S cargo-audit`), `ruff`, `mypy`, `pytest`,
+WeeChat with `weechat-headless`, the crates from `cargo fetch --locked`, and TLC, which
+goes in `tools/`:
 
 ```sh
 mkdir --parents tools
@@ -130,7 +131,7 @@ curl --fail --location --output tools/tla2tools.jar https://github.com/tlaplus/t
 
 | Command | What it does |
 |---|---|
-| `./check.sh` | Checks the Rust code, validates the specs and runs TLC on every configuration in `formal/`; offline; takes about 20 minutes on 16 cores |
+| `./check.sh` | Checks the Rust code and the WeeChat script, validates the specs and runs TLC on every configuration in `formal/`; offline; takes about 20 minutes on 16 cores |
 | `cargo audit` | Checks the dependencies for known vulnerabilities; downloads the current advisories |
 | `./tests/check_test.sh` | Tests `check.sh` itself |
 

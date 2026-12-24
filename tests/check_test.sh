@@ -7,12 +7,12 @@ work="$(mktemp --directory)"
 trap 'rm --recursive --force "$work"' EXIT
 failures=0
 
-# A fresh project that check.sh should accept, with only the probe model and a
-# crate without dependencies, so that these tests stay fast.
+# A fresh project that check.sh should accept, with only the probe model, a crate
+# without dependencies and an almost empty script, so that these tests stay fast.
 new_project() {
   local dir="$work/$1"
-  mkdir --parents "$dir/formal" "$dir/tools" "$dir/src"
-  cp "$root/check.sh" "$dir/"
+  mkdir --parents "$dir/formal" "$dir/tools" "$dir/src" "$dir/tests/python"
+  cp "$root/check.sh" "$root/pyproject.toml" "$dir/"
   cp --recursive "$root/openspec" "$dir/"
   cp --recursive "$root/formal/probe" "$dir/formal/"
   cp "$root/tools/tla2tools.jar" "$dir/tools/"
@@ -21,6 +21,9 @@ new_project() {
   printf 'version = 4\n\n[[package]]\nname = "fixture"\nversion = "0.0.0"\n' \
     >"$dir/Cargo.lock"
   printf '//! A crate that passes every check.\n' >"$dir/src/lib.rs"
+  printf '"""A script that passes every check."""\n' >"$dir/chut.py"
+  printf '"""Tests that pass."""\n\n\ndef test_passes() -> None:\n    """Passes."""\n' \
+    >"$dir/tests/python/test_fixture.py"
   printf '%s\n' "$dir"
 }
 
@@ -64,6 +67,36 @@ expect "a clippy warning fails" 1 "FAIL  cargo clippy" "$dir"
 dir="$(new_project failing-test)"
 printf '#[test]\nfn fails() {\n    assert_eq!(1, 2);\n}\n' >>"$dir/src/lib.rs"
 expect "a failing Rust test fails" 1 "FAIL  cargo test" "$dir"
+
+dir="$(new_project unformatted-script)"
+printf 'x  =  1\n' >>"$dir/chut.py"
+expect "unformatted Python fails" 1 "FAIL  ruff format" "$dir"
+
+dir="$(new_project script-lint)"
+printf '\nimport os\n' >>"$dir/chut.py"
+expect "an unused import fails" 1 "FAIL  ruff check" "$dir"
+
+dir="$(new_project test-types)"
+printf '    x: int = "text"\n    assert x\n' >>"$dir/tests/python/test_fixture.py"
+expect "a wrong type in a test fails" 1 "FAIL  mypy" "$dir"
+
+dir="$(new_project failing-python-test)"
+printf '    assert 1 == 2\n' >>"$dir/tests/python/test_fixture.py"
+expect "a failing Python test fails" 1 "FAIL  pytest" "$dir"
+
+dir="$(new_project no-python-tests)"
+rm "$dir/tests/python/test_fixture.py"
+printf '"""Not a test."""\n' >"$dir/tests/python/other.py"
+expect "finding no Python test fails" 1 "FAIL  pytest" "$dir"
+
+# Only what check.sh needs before it looks for pytest.
+dir="$(new_project no-pytest)"
+mkdir "$dir/bin"
+for tool in bash dirname mktemp rm cargo java openspec ruff mypy; do
+  ln --symbolic "$(command -v "$tool")" "$dir/bin/$tool"
+done
+PATH="$dir/bin" expect "a missing tool fails and is named" 1 \
+  "pytest is not installed" "$dir"
 
 dir="$(new_project violated)"
 sed --in-place 's/violates Small/pass/' "$dir/formal/probe/invariant.cfg"

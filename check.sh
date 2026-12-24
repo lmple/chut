@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Checks the Rust code, validates the OpenSpec files and runs TLC on every
-# configuration in formal/. Never uses the network.
+# Checks the Rust code and the WeeChat script, validates the OpenSpec files and
+# runs TLC on every configuration in formal/. Never uses the network.
 #
 # The first line of a configuration names its module, relative to the
 # configuration, and the result that counts as success:
@@ -30,7 +30,7 @@ fail() {
 
 require_tools() {
   local tool actual
-  for tool in cargo java openspec; do
+  for tool in cargo java openspec ruff mypy pytest weechat-headless; do
     command -v "$tool" >/dev/null || die "$tool is not installed"
   done
   if [[ ! -f "$jar" ]]; then
@@ -105,6 +105,10 @@ check_command "cargo fmt" cargo fmt --check
 check_command "cargo clippy" \
   cargo clippy --locked --offline --all-targets -- --deny warnings
 check_command "cargo test" cargo test --locked --offline
+check_command "ruff format" ruff format --check
+check_command "ruff check" ruff check
+check_command "mypy" mypy
+check_command "pytest" pytest
 check_command "openspec" openspec validate --all --strict --no-interactive
 mapfile -t configs < <(find formal -name '*.cfg' | sort)
 [[ "${#configs[@]}" -gt 0 ]] || die "no TLC configuration in formal/"

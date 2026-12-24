@@ -1,0 +1,24 @@
+# Settings of the development tools. chut.py is not a package and needs none of them.
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+include = ["chut.py", "tests/python/**/*.py", "tests/python/**/*.pyi"]
+
+[tool.ruff.lint]
+select = ["ANN", "B", "BLE", "D", "E", "F", "I", "RUF", "SIM", "UP", "W"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "pep257"
+
+[tool.mypy]
+files = ["tests/python"]
+python_version = "3.12"
+mypy_path = "tests/python:tests/python/stubs"
+strict = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+pythonpath = [".", "tests/python"]
+addopts = "--strict-config --strict-markers"
+xfail_strict = true

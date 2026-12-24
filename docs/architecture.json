@@ -1,0 +1,566 @@
+{
+  "project": "chut",
+  "commit": "4ac841e9cc70151f2d3ad07042c3eee8e283f4c1",
+  "summary": "chut is an end-to-end encrypted chat between two people over IRC, inside WeeChat. A WeeChat script shows and takes the chat; a separate Rust program, the helper, owns the keys and speaks MLS. Personal and unaudited.",
+  "components": [
+    {
+      "id": "script",
+      "name": "WeeChat script",
+      "role": "Shows and takes the chat in WeeChat, and guards the peer's name against plain text",
+      "entry": true,
+      "modules": [
+        {
+          "id": "callbacks",
+          "path": "chut.py",
+          "role": "What WeeChat calls: keys, commands, IRC lines, pipes"
+        },
+        {
+          "id": "state",
+          "path": "chut.py",
+          "role": "Class Script: peer, buffer, marks, guard"
+        },
+        {
+          "id": "process",
+          "path": "chut.py",
+          "role": "Class Helper: starts the helper, never blocks WeeChat"
+        },
+        {
+          "id": "rules",
+          "path": "chut.py",
+          "role": "Pure functions: names, frames, input, events"
+        }
+      ]
+    },
+    {
+      "id": "helper",
+      "name": "Helper program",
+      "role": "Reads commands, saves each change, and only then reports or sends",
+      "entry": true,
+      "modules": [
+        {
+          "id": "main",
+          "path": "src/main.rs",
+          "role": "Command line: chut init and chut helper"
+        },
+        {
+          "id": "init",
+          "path": "src/init.rs",
+          "role": "Creates the identity, once"
+        },
+        {
+          "id": "loop",
+          "path": "src/helper.rs",
+          "role": "The event loop: one command or deadline at a time"
+        },
+        {
+          "id": "protocol",
+          "path": "src/protocol.rs",
+          "role": "The JSON lines, their limits and versions"
+        },
+        {
+          "id": "schedule",
+          "path": "src/schedule.rs",
+          "role": "When the daily key update is due"
+        }
+      ]
+    },
+    {
+      "id": "session",
+      "name": "Session rules",
+      "role": "Decides what a message or command may change: consent, roles, updates",
+      "modules": [
+        {
+          "id": "rules",
+          "path": "src/session.rs",
+          "role": "Starting, updating, sending and receiving"
+        },
+        {
+          "id": "saved",
+          "path": "src/session/saved.rs",
+          "role": "The one saved row that these rules read and write"
+        }
+      ]
+    },
+    {
+      "id": "mls",
+      "name": "MLS wrapper",
+      "role": "The only code that touches cryptographic messages, through OpenMLS",
+      "modules": [
+        {
+          "id": "wrapper",
+          "path": "src/mls.rs",
+          "role": "Offers, Welcomes, updates, encryption, and the checks OpenMLS leaves open"
+        }
+      ]
+    },
+    {
+      "id": "network",
+      "name": "Lines and queues",
+      "role": "Turns messages into IRC lines and back, and decides which line goes when",
+      "modules": [
+        {
+          "id": "hub",
+          "path": "src/network.rs",
+          "role": "Joins the parts below for the helper"
+        },
+        {
+          "id": "frame",
+          "path": "src/frame.rs",
+          "role": "One IRC line: chut1:id:index:count:payload"
+        },
+        {
+          "id": "reassembly",
+          "path": "src/reassembly.rs",
+          "role": "Rebuilds messages from lines in any order"
+        },
+        {
+          "id": "outbox",
+          "path": "src/outbox.rs",
+          "role": "Speed, order, and sending again until confirmed"
+        },
+        {
+          "id": "queue",
+          "path": "src/chat.rs",
+          "role": "Chat that is not encrypted yet, at most 50 messages"
+        },
+        {
+          "id": "reports",
+          "path": "src/reports.rs",
+          "role": "Limits the warnings that strangers can cause"
+        }
+      ]
+    },
+    {
+      "id": "state",
+      "name": "Saved state",
+      "role": "Keeps identity, pin and session on disk, whole or not at all",
+      "modules": [
+        {
+          "id": "dir",
+          "path": "src/state_dir.rs",
+          "role": "The private, locked directory"
+        },
+        {
+          "id": "store",
+          "path": "src/store.rs",
+          "role": "session.db: one transaction per change"
+        },
+        {
+          "id": "seal",
+          "path": "src/store/seal.rs",
+          "role": "A checksum over the whole database"
+        },
+        {
+          "id": "identity",
+          "path": "src/identity.rs",
+          "role": "The long-term key and its fingerprint"
+        },
+        {
+          "id": "pin",
+          "path": "src/pin.rs",
+          "role": "The peer's fingerprint, and role A or B"
+        },
+        {
+          "id": "psk",
+          "path": "src/psk.rs",
+          "role": "The optional pre-shared key"
+        },
+        {
+          "id": "files",
+          "path": "src/files.rs",
+          "role": "Replaces a file as a whole"
+        }
+      ]
+    },
+    {
+      "id": "formal",
+      "name": "Formal model",
+      "role": "The session rules in TLA+, with an attacker who controls the network",
+      "modules": [
+        {
+          "id": "safety",
+          "path": "formal/Session.tla",
+          "role": "State machine, attacker, crashes, safety properties"
+        },
+        {
+          "id": "liveness",
+          "path": "formal/SessionLive.tla",
+          "role": "Lossy network, fairness, Convergence"
+        },
+        {
+          "id": "broken",
+          "path": "formal/broken",
+          "role": "21 deliberate defects that must be found"
+        },
+        {
+          "id": "reach",
+          "path": "formal/reach",
+          "role": "16 situations that must be possible"
+        }
+      ]
+    },
+    {
+      "id": "checks",
+      "name": "Checks",
+      "role": "Runs every test and every model configuration, offline",
+      "entry": true,
+      "modules": [
+        {
+          "id": "run",
+          "path": "check.sh",
+          "role": "Runs everything, and knows the expected result of each model run"
+        },
+        {
+          "id": "rust",
+          "path": "tests",
+          "role": "The helper as a program, from outside"
+        },
+        {
+          "id": "python",
+          "path": "tests/python",
+          "role": "The script, and two real WeeChats with real helpers"
+        },
+        {
+          "id": "two-sides",
+          "path": "src/helper/both_sides_test.rs",
+          "role": "Two helpers, a bad network, a kill at every point"
+        },
+        {
+          "id": "kill",
+          "path": "src/store/kill_test.rs",
+          "role": "A kill at every row of an OpenMLS commit"
+        }
+      ]
+    },
+    {
+      "id": "weechat",
+      "name": "WeeChat",
+      "role": "The IRC client that loads the script",
+      "external": true
+    },
+    {
+      "id": "openmls",
+      "name": "OpenMLS",
+      "role": "The MLS protocol and its cryptography (libcrux)",
+      "external": true
+    },
+    {
+      "id": "sqlite",
+      "name": "SQLite",
+      "role": "The database, compiled into the helper",
+      "external": true
+    },
+    {
+      "id": "tlc",
+      "name": "TLC",
+      "role": "The TLA+ model checker, a pinned jar",
+      "external": true
+    }
+  ],
+  "links": [
+    {
+      "from": "weechat",
+      "to": "script/callbacks",
+      "kind": "events",
+      "evidence": "chut.py:1535",
+      "label": "keys, IRC lines"
+    },
+    {
+      "from": "script/state",
+      "to": "weechat",
+      "kind": "calls",
+      "evidence": "chut.py:1103",
+      "label": "sends lines"
+    },
+    {
+      "from": "script/callbacks",
+      "to": "script/state",
+      "kind": "calls",
+      "evidence": "chut.py:1368"
+    },
+    {
+      "from": "script/state",
+      "to": "script/process",
+      "kind": "calls",
+      "evidence": "chut.py:872",
+      "label": "starts, stops"
+    },
+    {
+      "from": "script/state",
+      "to": "script/rules",
+      "kind": "calls",
+      "evidence": "chut.py:1093"
+    },
+    {
+      "from": "script/process",
+      "to": "helper/main",
+      "kind": "calls",
+      "evidence": "chut.py:503",
+      "label": "starts"
+    },
+    {
+      "from": "script/process",
+      "to": "helper/loop",
+      "kind": "data",
+      "evidence": "chut.py:536",
+      "label": "commands"
+    },
+    {
+      "from": "helper/loop",
+      "to": "script/process",
+      "kind": "events",
+      "evidence": "src/helper.rs:95",
+      "label": "events"
+    },
+    {
+      "from": "helper/main",
+      "to": "helper/loop",
+      "kind": "calls",
+      "evidence": "src/main.rs:87"
+    },
+    {
+      "from": "helper/main",
+      "to": "helper/init",
+      "kind": "calls",
+      "evidence": "src/main.rs:91"
+    },
+    {
+      "from": "helper/loop",
+      "to": "helper/protocol",
+      "kind": "calls",
+      "evidence": "src/helper.rs:436",
+      "label": "parses"
+    },
+    {
+      "from": "helper/loop",
+      "to": "helper/schedule",
+      "kind": "calls",
+      "evidence": "src/helper.rs:287",
+      "label": "update due?"
+    },
+    {
+      "from": "helper/init",
+      "to": "state/identity",
+      "kind": "calls",
+      "evidence": "src/init.rs:31"
+    },
+    {
+      "from": "helper/init",
+      "to": "state/store",
+      "kind": "calls",
+      "evidence": "src/init.rs:36"
+    },
+    {
+      "from": "helper/loop",
+      "to": "state/dir",
+      "kind": "calls",
+      "evidence": "src/helper.rs:57",
+      "label": "locks"
+    },
+    {
+      "from": "helper/loop",
+      "to": "state/store",
+      "kind": "calls",
+      "evidence": "src/helper.rs:62",
+      "label": "opens"
+    },
+    {
+      "from": "helper/loop",
+      "to": "network/hub",
+      "kind": "calls",
+      "evidence": "src/helper.rs:320",
+      "label": "lines, chat"
+    },
+    {
+      "from": "helper/loop",
+      "to": "session/rules",
+      "kind": "calls",
+      "evidence": "src/helper.rs:323",
+      "label": "messages, commands"
+    },
+    {
+      "from": "session/rules",
+      "to": "session/saved",
+      "kind": "data",
+      "evidence": "src/session.rs:292"
+    },
+    {
+      "from": "session/rules",
+      "to": "mls/wrapper",
+      "kind": "calls",
+      "evidence": "src/session.rs:561",
+      "label": "encrypts, decrypts"
+    },
+    {
+      "from": "session/rules",
+      "to": "state/store",
+      "kind": "data",
+      "evidence": "src/session.rs:291",
+      "label": "one transaction"
+    },
+    {
+      "from": "session/rules",
+      "to": "state/pin",
+      "kind": "data",
+      "evidence": "src/session.rs:892",
+      "label": "replaces"
+    },
+    {
+      "from": "session/rules",
+      "to": "state/psk",
+      "kind": "data",
+      "evidence": "src/session.rs:301",
+      "label": "reads"
+    },
+    {
+      "from": "session/rules",
+      "to": "network/frame",
+      "kind": "calls",
+      "evidence": "src/session.rs:562",
+      "label": "does it fit?"
+    },
+    {
+      "from": "mls/wrapper",
+      "to": "openmls",
+      "kind": "calls",
+      "evidence": "src/mls.rs:723",
+      "label": "groups, keys"
+    },
+    {
+      "from": "openmls",
+      "to": "sqlite",
+      "kind": "data",
+      "evidence": "src/mls.rs:439",
+      "label": "keys"
+    },
+    {
+      "from": "state/store",
+      "to": "sqlite",
+      "kind": "calls",
+      "evidence": "src/store.rs:257",
+      "label": "session.db"
+    },
+    {
+      "from": "state/store",
+      "to": "state/seal",
+      "kind": "calls",
+      "evidence": "src/store.rs:218"
+    },
+    {
+      "from": "state/store",
+      "to": "state/files",
+      "kind": "calls",
+      "evidence": "src/store.rs:166"
+    },
+    {
+      "from": "state/identity",
+      "to": "state/files",
+      "kind": "calls",
+      "evidence": "src/identity.rs:117"
+    },
+    {
+      "from": "state/pin",
+      "to": "state/files",
+      "kind": "calls",
+      "evidence": "src/pin.rs:48"
+    },
+    {
+      "from": "network/hub",
+      "to": "network/frame",
+      "kind": "calls",
+      "evidence": "src/network.rs:71",
+      "label": "reads a line"
+    },
+    {
+      "from": "network/hub",
+      "to": "network/reassembly",
+      "kind": "calls",
+      "evidence": "src/network.rs:78"
+    },
+    {
+      "from": "network/hub",
+      "to": "network/outbox",
+      "kind": "calls",
+      "evidence": "src/network.rs:154"
+    },
+    {
+      "from": "network/hub",
+      "to": "network/queue",
+      "kind": "calls",
+      "evidence": "src/network.rs:95"
+    },
+    {
+      "from": "network/hub",
+      "to": "network/reports",
+      "kind": "calls",
+      "evidence": "src/network.rs:89"
+    },
+    {
+      "from": "network/outbox",
+      "to": "network/frame",
+      "kind": "calls",
+      "evidence": "src/outbox.rs:243",
+      "label": "splits"
+    },
+    {
+      "from": "formal/liveness",
+      "to": "formal/safety",
+      "kind": "imports",
+      "evidence": "formal/SessionLive.tla:8"
+    },
+    {
+      "from": "checks/run",
+      "to": "tlc",
+      "kind": "calls",
+      "evidence": "check.sh:86",
+      "label": "runs"
+    },
+    {
+      "from": "checks/run",
+      "to": "formal",
+      "kind": "data",
+      "evidence": "check.sh:113",
+      "label": "each configuration"
+    },
+    {
+      "from": "checks/run",
+      "to": "checks/python",
+      "kind": "calls",
+      "evidence": "check.sh:111"
+    },
+    {
+      "from": "checks/run",
+      "to": "checks/rust",
+      "kind": "calls",
+      "evidence": "check.sh:107"
+    },
+    {
+      "from": "checks/rust",
+      "to": "helper/main",
+      "kind": "calls",
+      "evidence": "tests/common/mod.rs:30",
+      "label": "runs it"
+    },
+    {
+      "from": "checks/python",
+      "to": "script",
+      "kind": "calls",
+      "evidence": "tests/python/weechat_driver.py:30",
+      "label": "loads it"
+    },
+    {
+      "from": "checks/two-sides",
+      "to": "helper/loop",
+      "kind": "calls",
+      "evidence": "src/helper/both_sides_test.rs:52",
+      "label": "both sides"
+    },
+    {
+      "from": "checks/kill",
+      "to": "state/store",
+      "kind": "calls",
+      "evidence": "src/store/kill_test.rs:7",
+      "label": "kills it"
+    }
+  ]
+}

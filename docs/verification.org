@@ -1,0 +1,278 @@
+#+title: chut: how the protocol was verified
+#+options: ^:nil
+
+The rules for starting a session, sending chat and replacing keys were written as a formal
+model, and a program tried every possible order of events within fixed limits: every
+crash, every lost, repeated, delayed or forged message.
+
+*This is model checking, not a proof.* Within the limits no case was left out. Beyond them,
+nothing is shown. It is also about the rules, not about the cryptography, and not directly
+about the Rust code. The [[#limits][last sections]] say exactly what is missing.
+
+The numbers are in [[file:../formal/README.md][formal/README.md]].
+
+* Why a model
+
+A test runs one order of events. The mistakes that matter here need an unlucky one: a crash
+between two steps while an old message is replayed and both users press a key. There are
+millions of such orders, and nobody thinks of all of them. A model checker does not have to
+think: it tries them.
+
+#+begin_src plantuml :file verification.svg :exports none
+skinparam backgroundColor transparent
+skinparam defaultFontColor #768390
+skinparam ArrowColor #8b949e
+skinparam RectangleBorderColor #8b949e
+skinparam RectangleBackgroundColor transparent
+skinparam DatabaseBorderColor #8b949e
+skinparam DatabaseBackgroundColor transparent
+skinparam CloudBorderColor #d0604c
+skinparam CloudBackgroundColor transparent
+skinparam NoteBackgroundColor transparent
+skinparam NoteBorderColor #8b949e
+rectangle "Specification\nopenspec/specs" as spec
+rectangle "Model in TLA+\nformal/Session.tla" as model
+rectangle "TLC\ntries every order of events" as tlc
+rectangle "Rust helper\nsrc/" as code
+rectangle "Tests\nrandom orders, kills, two WeeChats" as tests
+rectangle "Properties hold\nwithin the limits" as r1
+rectangle "The code does it too\nin all cases tried" as r2
+spec --> model
+spec --> code
+model --> tlc
+tlc --> r1
+code --> tests
+tests --> r2
+model .right.> code : no proof connects them,\nonly the same specification\nand tests of the same rules
+#+end_src
+
+[[file:verification.svg]]
+
+* What the model contains
+
+It describes two peers, A and B, and a network that belongs to an attacker.
+
+#+begin_src plantuml :file model.svg :exports none
+skinparam backgroundColor transparent
+skinparam defaultFontColor #768390
+skinparam ArrowColor #8b949e
+skinparam RectangleBorderColor #8b949e
+skinparam RectangleBackgroundColor transparent
+skinparam DatabaseBorderColor #8b949e
+skinparam DatabaseBackgroundColor transparent
+skinparam CloudBorderColor #d0604c
+skinparam CloudBackgroundColor transparent
+skinparam NoteBackgroundColor transparent
+skinparam NoteBorderColor #8b949e
+rectangle "Peer A" as A {
+  rectangle "mem\nstate in memory" as am
+  database "saved\nstate on disk" as as1
+  rectangle "unsent\nmade, not sent yet" as au
+}
+cloud "net\nevery message ever sent,\nnothing is ever removed" as net
+rectangle "Attacker\ndelivers any of them, at any time,\nany number of times, or never;\nadds damaged and invented ones,\nand some signed with its own key" as X
+rectangle "Peer B\nthe same three parts" as B
+am --> as1 : save
+as1 --> am : crash: start again\nfrom what was saved
+am --> au : make a message
+au --> net : send
+net -right-> X
+X --> B : deliver
+B --> net : send
+X --> A : deliver
+#+end_src
+
+[[file:model.svg]]
+
+- *The attacker* has no separate program. TLC simply tries every message that was ever sent, at
+  every moment, for either peer. Loss, delay, new order and replay are all included. What it adds
+  is in [[file:../formal/Session.tla::68][Forged]].
+- *Cryptography is ideal.* A message is accepted only if the right peer made it with the right
+  keys ([[file:../formal/Session.tla::132][Authentic]]). The model asks: if MLS keeps its promises, are
+  /our/ rules right?
+- *Failures.* A peer can crash at any moment and loses what wasn't saved
+  ([[file:../formal/Session.tla::257][Crash]]), or lose its whole session ([[file:../formal/Session.tla::269][Lose]]).
+
+Each step of the model has its counterpart in the code:
+
+| Step of the model | What happens | In the code |
+|---+---+---|
+| [[file:../formal/Session.tla::141][StartA]], [[file:../formal/Session.tla::149][StartB]] | A user runs start | [[file:../src/session.rs::402][start_a]], [[file:../src/session.rs::434][start_b]] |
+| [[file:../formal/Session.tla::174][RedoA]], [[file:../formal/Session.tla::165][RedoB]] | Start again replaces a Welcome or offer | the same functions |
+| [[file:../formal/Session.tla::306][ReceiveOffer]] | A answers with a Welcome | [[file:../src/session.rs::460][answer]] |
+| [[file:../formal/Session.tla::320][ReceiveWelcome]] | B installs the session | [[file:../src/session.rs::785][join]] |
+| [[file:../formal/Session.tla::205][SendQueued]] | Chat is encrypted | [[file:../src/session.rs::550][send]] |
+| [[file:../formal/Session.tla::212][Propose]], [[file:../formal/Session.tla::229][Rekey]] | B asks for new keys, A replaces its own | [[file:../src/session.rs::505][begin_update]] |
+| [[file:../formal/Session.tla::332][ReceiveUpdate]] | A commits B's update | [[file:../src/session.rs::677][commit]] |
+| [[file:../formal/Session.tla::342][ReceiveCommit]] | B moves to the new keys | [[file:../src/session.rs::698][apply]] |
+| [[file:../formal/Session.tla::362][ReceiveRepeated]] | B acknowledges again | [[file:../src/session.rs::735][acknowledge_again]] |
+| [[file:../formal/Session.tla::373][ReceiveApp]] | Chat or an acknowledgement arrives | [[file:../src/session.rs::812][decrypt]] |
+| [[file:../formal/Session.tla::284][Expire]] | An offer or Welcome is too old | [[file:../src/session.rs::353][expire]] |
+| [[file:../formal/Session.tla::118][Save]] | State goes to memory and disk in one step | [[file:../src/session.rs::286][try_change]] |
+
+* How TLC searches
+
+It begins in the first state, does every step that is possible there, and does the same for
+every new state it finds, until there is nothing new. After each step it checks every property.
+These are the first few states of chut:
+
+#+begin_src plantuml :file search.svg :exports none
+skinparam backgroundColor transparent
+skinparam defaultFontColor #768390
+skinparam ArrowColor #8b949e
+skinparam StateBackgroundColor transparent
+skinparam StateBorderColor #8b949e
+skinparam StateFontColor #768390
+skinparam StateStartColor #8b949e
+skinparam StateEndColor #8b949e
+hide empty description
+state "nothing has happened" as S0
+state "A has started" as S1
+state "B has started" as S2
+state "both have started" as S3
+state "B has started,\noffer sent" as S4
+state "both have started,\noffer sent" as S5
+state "A has answered" as S6
+state "..." as S7
+S0 --> S1 : StartA
+S0 --> S2 : StartB
+S1 --> S3 : StartB
+S2 --> S3 : StartA
+S2 --> S4 : SendControl(B)
+S3 --> S5 : SendControl(B)
+S4 --> S5 : StartA
+S5 --> S6 : ReceiveOffer
+S6 --> S7
+#+end_src
+
+[[file:search.svg]]
+
+Different ways that end in the same state are followed only once from there. The number of states
+still grows quickly, so each run has limits: how many starts, messages, updates, crashes and so
+on may happen. There are ten configurations for safety, each with more of something else. The
+largest one that ~check.sh~ runs has 8,066,230 different states, and all ten together about
+28 million. The largest single run, by hand, had 11,004,652.
+
+* What is checked
+
+The first kind of property says that something bad never happens.
+
+| Property | In words | Rule | A defect that TLC finds with it |
+|---+---+---+---|
+| [[file:../formal/Session.tla::446][NoPlaintextOnWire]] | No unencrypted chat is ever sent | INV-1 | chat without a session is sent as it is |
+| [[file:../formal/Session.tla::451][ConsentBeforeInstall]] | Each new session uses up a start of the side's own user | INV-2 | A answers without its user |
+| [[file:../formal/Session.tla::456][PinnedPeerOnly]] | Sessions exist only with the pinned peer | INV-2 | any correct signature is accepted |
+| [[file:../formal/Session.tla::467][PersistBeforeSend]] | What a message depends on is on disk before it is sent | INV-3 | send first, save later |
+| [[file:../formal/Session.tla::474][NoKeyReuse]] | No two messages are encrypted with the same key | INV-3 | the counter isn't saved |
+| [[file:../formal/Session.tla::479][AuthBeforeChange]] | What counts as received was really sent by the peer | INV-4 | the counter moves before the check |
+| [[file:../formal/Session.tla::490][AtMostOnce]] | No chat message is shown twice | INV-5 | a used counter is accepted again |
+| [[file:../formal/Session.tla::493][BoundedBuffers]] | The chat queue has a limit | INV-5 | no limit |
+| [[file:../formal/Session.tla::496][NoStrandedChat]] | Queued chat has a session, or a start that may bring one | | the queue is kept after a start expired |
+| [[file:../formal/Session.tla::501][ControlMatchesState]] | What is sent again is what the state waits for | | the old Welcome is still sent |
+| [[file:../formal/Session.tla::512][OnlyACommits]] | Only A replaces keys | | B commits too |
+| [[file:../formal/Session.tla::517][SameEpochSameState]] | Same session and epoch mean the same keys | | B commits too |
+| [[file:../formal/Session.tla::521][EpochLead]] | A is at most one epoch ahead of B | | A commits again too early |
+
+~TypeOK~, a check of the model itself, makes it fourteen.
+
+The second kind says that something good happens in the end. There is one,
+[[file:../formal/SessionLive.tla::96][Convergence]]: whatever went wrong, both sides get back to the
+same session and the same keys, with nothing left waiting. It has seven configurations. It holds only
+under conditions that no protocol can do without: failures stop at some point, a message that is sent
+again and again arrives at some point, and a user who has to type ~/chut start~ does so. A
+server that blocks everything can stop the chat, but not cause a wrong state.
+
+* How we know that the checks work
+
+A check that can't fail shows nothing. So ~check.sh~ also runs configurations that must fail:
+
+- *21 deliberate defects* in [[file:../formal/broken][formal/broken]]. Each switches one mistake on, and TLC has to report
+  exactly the property that is meant to catch it.
+- *16 situations* in [[file:../formal/reach][formal/reach]]. Each claims that something can never happen, such as an update
+  that succeeds after a crash. TLC has to prove the claim wrong. Otherwise the model might
+  hold its properties only because it never does anything.
+
+This is what TLC answers when the counter of sent messages isn't saved
+([[file:../formal/broken/counter-not-saved.cfg][counter-not-saved.cfg]]). It is the shortest way to the mistake, eleven steps, found after
+340 different states:
+
+#+begin_src plantuml :file counterexample.svg :exports none
+skinparam backgroundColor transparent
+skinparam defaultFontColor #768390
+skinparam ArrowColor #8b949e
+skinparam SequenceLifeLineBorderColor #8b949e
+skinparam ParticipantBorderColor #8b949e
+skinparam ParticipantBackgroundColor transparent
+skinparam NoteBackgroundColor transparent
+skinparam NoteBorderColor #8b949e
+skinparam SequenceGroupBorderColor #8b949e
+skinparam SequenceGroupBackgroundColor transparent
+skinparam SequenceGroupBodyBackgroundColor transparent
+hide footbox
+participant "Side A" as A
+participant "Side B" as B
+participant "B's disk" as D
+A -> A: 1. user runs start
+B -> B: 2. user runs start
+B -> A: 3. offer
+A -> A: 4. makes a Welcome
+A -> B: 5. Welcome
+B -> D: 6. installs the session, makes an\nacknowledgement with key 1.\nThe defect: the disk still says "0 sent"
+B -> A: 7. acknowledgement, key 1
+B -> B: 8. crash
+D -> B: starts again with "0 sent"
+B -> B: 9. user enters chat
+B -> B: 10. encrypts it with key 1
+B -> A: 11. chat, key 1
+note over A, B: two different messages with the same key: NoKeyReuse is violated
+#+end_src
+
+[[file:counterexample.svg]]
+
+In the real model the counter is saved in the same step, and TLC finds no such way.
+
+* What it found
+
+- *Who agreed to what.* The first wording of the consent rule was wrong. B could install two
+  sessions after one start of A: B installs a session, its acknowledgement is lost, and B's user
+  starts again. The behaviour is right, since A's user asked for a session and didn't have one
+  yet. So the rule now counts for each side.
+- *After an expired start, twice.* In the first plan, A ignored the offer that it had to
+  answer again, and an update that waited in the old session was lost, which broke that session.
+  Both were fixed before the code was written ([[file:../openspec/changes/archive/2026-12-23-session-start/design.md][D11]]). Each is now one of
+  the 21 defects.
+
+It also missed one. B used to make a new acknowledgement for every replayed commit, so a server
+could use up B's counter. The model has no limit for counters and can't see that. It was noticed while
+the model was written, and a test covers it now.
+
+* What it doesn't show
+:PROPERTIES:
+:CUSTOM_ID: limits
+:END:
+
+| Not shown | What there is instead |
+|---+---|
+| Anything beyond the limits, such as five updates in one session | nothing; a real proof would be needed |
+| That MLS, OpenMLS and the ciphers are secure | trust in them; chut writes no cryptography |
+| That the code follows the model | tests of the same rules, with random orders: [[file:../src/session/tests.rs::1400][any_order_of_events_keeps_the_rules]] |
+| That a save is whole or not at all | tests that kill the helper at every point: [[file:../src/store/kill_test.rs::356][kill_test.rs]]; not tested with a real power cut |
+| Lines, frames, dates, the pre-shared key, numbers of messages | tests in Rust |
+| Keys or chat in logs, file permissions (INV-6) | tests that search all output: [[file:../tests/secrets.rs::287][secrets.rs]] |
+| The WeeChat script and its guard | tests with real WeeChats |
+| That chat arrives | nothing: chat can be lost, and is then reported as a gap |
+
+No one outside the project has reviewed any of this.
+
+* Running it yourself
+
+~./check.sh~ runs everything; the README says what it needs. For one configuration, from
+~formal/~:
+
+#+begin_src sh
+java -XX:+UseParallelGC -cp ../tools/tla2tools.jar tlc2.TLC -workers auto \
+  -noGenerateSpecTE -metadir "$(mktemp -d)" -config Session.cfg Session.tla
+#+end_src
+
+To see a counterexample, use ~-config broken/counter-not-saved.cfg~. TLC then prints every state
+on the way to the mistake.

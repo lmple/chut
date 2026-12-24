@@ -181,6 +181,14 @@ curl --fail --location --output tools/tla2tools.jar https://github.com/tlaplus/t
 | `cargo audit` | Checks the dependencies for known vulnerabilities; downloads the current advisories |
 | `./tests/check_test.sh` | Tests `check.sh` itself |
 
+## How it works
+
+| Document | Content |
+|---|---|
+| [`docs/architecture.org`](docs/architecture.org) | The parts and why they are cut this way, with diagrams |
+| [`docs/flows.org`](docs/flows.org) | Starting a session, sending a message, replacing the keys, step by step |
+| [`docs/verification.org`](docs/verification.org) | How the protocol was checked with a formal model, and what that doesn't show |
+
 The specification is in `openspec/specs/`. The designs behind it are in
 `openspec/changes/archive/`: `2026-12-23-session-protocol/design.md` for the protocol,
 `2026-12-23-helper-foundation/design.md` for the helper,

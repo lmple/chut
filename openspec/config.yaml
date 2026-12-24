@@ -1,0 +1,42 @@
+schema: spec-driven
+
+context: |
+  chut: end-to-end encrypted 1:1 chat over IRC for WeeChat, replacing FiSH.
+  Personal and unaudited. Two users, one device each.
+
+  Decisions (challenge only with evidence):
+  - MLS (RFC 9420) via OpenMLS. Never write our own primitives or ratchet.
+  - Suite MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519 (0x0011), from
+    draft-ietf-mls-pq-ciphersuites and so still experimental, kept in one place
+    so we can follow the draft until it is final.
+  - Ed25519 identities, fingerprints compared out of band, then pinned. No CA.
+  - Optional external PSK through MLS's own mechanism.
+  - Only role A commits. Role B sends update proposals.
+  - Rust helper owns keys, crypto, framing and state. chut.py (stdlib only) is
+    a thin WeeChat script using versioned JSON lines over stdin/stdout.
+
+  Attackers: a malicious IRC server or network that reads, drops, reorders,
+  replays, injects and modifies; and recording now to decrypt later with a
+  quantum computer.
+  Out of scope: metadata, compromised endpoints, groups, multi-device, offline.
+  Known gap: authentication is classical (Ed25519).
+
+  Invariants:
+  - INV-1 Never emit plaintext to IRC. On error, send nothing and report it.
+  - INV-2 No silent re-handshake, key change or downgrade.
+  - INV-3 Persist state atomically before emitting a message that depends on it.
+  - INV-4 Change receive state only after authentication succeeds.
+  - INV-5 Reject replays. Bound skipped messages, fragments and buffers.
+  - INV-6 Never log keys, state or plaintext. State files are 0600.
+
+rules:
+  specs:
+    - Give each requirement a stable ID and cite the invariants it supports
+    - Cover loss, reordering, replay, tampering and crash scenarios
+  design:
+    - Map each requirement to a TLA+ property, a Rust test, or both
+    - State what the TLA+ model abstracts away
+  tasks:
+    - Put TLA+ tasks before the Rust code that depends on them
+    - Start each behaviour with a failing test
+    - End each task group with ./check.sh passing

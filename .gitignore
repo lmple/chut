@@ -1,0 +1,16 @@
+# TLC, pinned by SHA-256 in check.sh
+/tools/tla2tools.jar
+
+# TLC output, when it is run by hand
+states/
+*_TTrace_*.tla
+*_TTrace_*.bin
+
+# Rust build output
+/target/
+
+# Caches of the Python tools
+__pycache__/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/

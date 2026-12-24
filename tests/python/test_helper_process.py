@@ -330,11 +330,14 @@ def _callbacks() -> list[str]:
 
 
 def test_all_callbacks_are_found() -> None:
-    """Every function that WeeChat calls by name has the wrapper."""
+    """Every function that WeeChat calls by name has the wrapper.
+
+    Except the last check of the guard, whose answer is a line. test_guard.py forces its errors.
+    """
     script = (ROOT / "chut.py").read_text()
     named = set(re.findall(r'"(on_\w+)"', script))
     assert named
-    assert named <= set(_callbacks())
+    assert named - set(_callbacks()) == {"on_outgoing"}
 
 
 @pytest.mark.parametrize(

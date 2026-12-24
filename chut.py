@@ -602,8 +602,19 @@ _SETTINGS: Final = {
 }
 _NO_PEER: Final = "Say who your peer is: /chut peer <server> <nick>"
 _RESTART: Final = "Type /chut restart to start it again"
+_INSTEAD: Final = (
+    "Write in the chut buffer instead, or type /chut guard off to send without encryption"
+)
 # How often the same trouble is reported, and how long a 401 can be the answer to a frame.
 _MINUTE: Final = 60.0
+
+# Marks stand in the left column, which text cannot reach. WeeChat makes that column as wide as its
+# longest entry, so they are short, and reasons stand elsewhere (WEE-11).
+_WAITING: Final = "waiting"
+_REFUSED: Final = "not sent"
+_LOST: Final = "not sent?"
+_LATE: Final = "late"
+_FURTHER_LINE: Final = "│"
 
 
 def _as_text(value: str | bytes) -> str:
@@ -618,6 +629,26 @@ def _parse(line: str) -> dict[str, str]:
 def _symbol(name: str) -> str:
     """Return WeeChat's symbol for a kind of line. It comes with the tab that ends the column."""
     return w.prefix(name).removesuffix("\t") + w.color("reset")
+
+
+def _marked(prefix: str, mark: str) -> str:
+    return f"{prefix} ({mark})" if mark else prefix
+
+
+def _tag(number: int) -> str:
+    return f"chut_id_{number}"
+
+
+def _find_line(buffer: str, tag: str) -> str:
+    """Return the data of the newest line whose first tag is this one, or an empty pointer."""
+    lines = w.hdata_pointer(w.hdata_get("buffer"), buffer, "own_lines")
+    line = w.hdata_pointer(w.hdata_get("lines"), lines, "last_line")
+    while line:
+        data = w.hdata_pointer(w.hdata_get("line"), line, "data")
+        if w.hdata_string(w.hdata_get("line_data"), data, "0|tags_array") == tag:
+            return data
+        line = w.hdata_pointer(w.hdata_get("line"), line, "prev_line")
+    return ""
 
 
 def _has_row(infolist: str, matches: Callable[[str], bool]) -> bool:
@@ -641,16 +672,61 @@ class Script:
         self._hooks: list[str] = []
         self._told: dict[str, object] = {}
         self._fingerprint = ""
+        self._forget_helper()
+        self._messages = Messages()
+        # The left column of messages that can still change, without their marks.
+        self._prefixes: dict[int, str] = {}
+        self._recall = Recall()
+        self._title = ""
         self._reported: dict[str, float] = {}
         self._last_line = -_MINUTE
+        # Never saved, so that it is on again after the next start (WEE-17).
+        self._guard = True
+        self._sending: str | None = None
+
+    def _forget_helper(self) -> None:
+        # Whether it has answered, and what it said since its start.
+        self._greeted = False
+        self._role: str | None = None
+        self._state = ""
+        self._epoch: int | None = None
 
     # The buffer.
 
     def _buffer(self) -> str:
-        properties = {"title": "chut", "localvar_set_no_log": "1"}
-        return w.buffer_search("python", _NAME) or w.buffer_new_props(
-            _NAME, properties, "on_input", "", "", ""
-        )
+        if buffer := w.buffer_search("python", _NAME):
+            return buffer
+        self._title = self._describe()
+        properties = {
+            "title": self._title,
+            "localvar_set_no_log": "1",
+            # Otherwise text from a relay is cut into one message for each line.
+            "input_multiline": "1",
+        }
+        return w.buffer_new_props(_NAME, properties, "on_input", "", "", "")
+
+    def _describe(self) -> str:
+        if self.peer is None:
+            return "chut: no peer"
+        away = " (offline)" if self.peer.away else ""
+        parts = [f"chut: {self.peer.nick} on {self.server}{away}"]
+        if self.helper is None:
+            parts.append("helper stopped")
+        elif self._state:
+            parts.append(f"session: {STATES[self._state][1]}")
+        if waiting := self._messages.summary(away=self.peer.away):
+            parts.append(waiting)
+        if not self._guard:
+            parts.append("guard off")
+        return safe(" | ".join(parts))
+
+    def refresh_title(self) -> None:
+        """Show what has changed, if the buffer is open."""
+        title = self._describe()
+        buffer = w.buffer_search("python", _NAME)
+        if buffer and title != self._title:
+            self._title = title
+            w.buffer_set(buffer, "title", title)
 
     def show(self, text: str) -> None:
         """Show a line about the state of things."""
@@ -662,6 +738,31 @@ class Script:
 
     def _print(self, prefix: str, tags: str, text: str) -> None:
         w.prnt_date_tags(self._buffer(), 0, tags, f"{_symbol(prefix)}\t{safe(text)}")
+
+    def _print_chat(self, nick: str, color: str, mark: str, tags: str, text: str) -> str:
+        """Show chat, and return its left column without the mark."""
+        name = f"{color}{safe(nick)}{w.color('reset')}"
+        action = action_of(text)
+        prefix = name if action is None else _symbol("action")
+        first, *further = (
+            w.hook_modifier_exec("irc_color_decode", "1", line)
+            for line in chat_lines(text if action is None else action)
+        )
+        if action is not None:
+            first = f"{name} {first}"
+        buffer = self._buffer()
+        # The tag keeps chat out of logs even if the user changes the buffer's variables (WEE-8).
+        w.prnt_date_tags(buffer, 0, f"{tags},no_log", f"{_marked(prefix, mark)}\t{first}")
+        for line in further:
+            w.prnt_date_tags(buffer, 0, "notify_none,no_log", f"{_FURTHER_LINE}\t{line}")
+        return prefix
+
+    def _change_mark(self, number: int, mark: str) -> None:
+        """Change the mark of one of the user's messages for the last time."""
+        prefix = self._prefixes.pop(number)
+        buffer = w.buffer_search("python", _NAME)
+        if buffer and (line := _find_line(buffer, _tag(number))):
+            w.hdata_update(w.hdata_get("line_data"), line, {"prefix": _marked(prefix, mark)})
 
     def complain(self, error: Exception) -> None:
         """Report a mistake in this script, without the message, which can contain chat."""
@@ -688,6 +789,7 @@ class Script:
         if server and is_nick(nick):
             self._watch(server, nick)
             self.start_helper()
+        self.refresh_title()
 
     def use_peer(self, server: str, nick: str) -> None:
         """Save who the peer is, and begin to watch them."""
@@ -756,6 +858,8 @@ class Script:
         """Start the helper, unless it runs."""
         if self.peer is None:
             raise UsageError(_NO_PEER)
+        # The user needs a place to write, also before there is something to show.
+        self._buffer()
         if self.helper:
             return
         program = str(Path(w.config_get_plugin("helper") or _NAME).expanduser())
@@ -783,6 +887,20 @@ class Script:
         if helper:
             with contextlib.suppress(BadOutputError):
                 self._handle_all(helper.stop())
+            self._helper_is_gone()
+
+    def _helper_is_gone(self) -> None:
+        """Nobody can say any more what became of the open messages (WEE-4)."""
+        self._forget_helper()
+        count = self._messages.waiting
+        for number in self._messages.open:
+            self._change_mark(number, _LOST)
+        self._messages = self._messages.lost()
+        if count:
+            self.show_error(
+                f"{count} {'message was' if count == 1 else 'messages were'} possibly not sent."
+                " Ask your peer before you send them again"
+            )
 
     def tell(self, command: dict[str, object]) -> None:
         """Send a command to the helper, if it runs."""
@@ -827,6 +945,7 @@ class Script:
         helper, self.helper = self.helper, None
         if helper:
             helper.abandon()
+            self._helper_is_gone()
             self.show_error(f"The helper has stopped: {reason}. {_RESTART}")
 
     def read_helper(self) -> None:
@@ -859,12 +978,112 @@ class Script:
                 if event["v"] != 1:
                     raise BadOutputError("it is of another version than this script")
                 self._fingerprint = event["fingerprint"]
+                self._role = event.get("role")
+                self._greeted = True
             case "send_line":
                 self._send_line(event["text"])
+            case "chat":
+                self._show_chat(event["text"], late=event["late"])
+            case "chat_status":
+                self._update_message(event["id"], event["status"], event["reason"] or "")
+            case "gap":
+                self._show_gap(event["count"])
+            case "session":
+                self._show_state(event["state"], event["epoch"])
+            case "updated":
+                self._epoch = event["epoch"]
+                self.show(f"The keys were replaced (epoch {self._epoch})")
+            case "pinned":
+                self._role = event["role"]
+                self.show(
+                    f"Pinned your peer's fingerprint {event['fingerprint']}. Next, both of you"
+                    " type /chut start"
+                )
+            case "offer":
+                since = age(event["created"], int(time.time()))
+                self._print(
+                    "network",
+                    "chut_status,notify_private",
+                    f"Your peer, with the fingerprint {event['fingerprint']}, has offered a new"
+                    f" session {since} ago. Type /chut start to accept it",
+                )
             case "error":
                 self.show_error(event["message"])
             case "unknown":
                 self.show_error("The helper reported something unknown to this script")
+
+    def _show_chat(self, text: str, *, late: bool) -> None:
+        nick = self.peer.nick if self.peer else ""
+        color = w.info_get("nick_color", nick)
+        self._print_chat(nick, color, _LATE if late else "", "chut_chat,notify_private", text)
+
+    def _show_gap(self, count: int) -> None:
+        self.show(
+            "1 message from your peer is missing. It may still arrive"
+            if count == 1
+            else f"{count} messages from your peer are missing. They may still arrive"
+        )
+
+    def _show_state(self, state: str, epoch: int | None) -> None:
+        if state != self._state:
+            self.show(STATES[state][0])
+        self._state, self._epoch = state, epoch
+
+    def _update_message(self, number: int, status: str, reason: str) -> None:
+        if status == "queued":
+            self._messages = self._messages.queued(number, reason)
+            return
+        self._messages = self._messages.finished(number)
+        if status == "sent":
+            self._change_mark(number, "")
+        else:
+            self._change_mark(number, _REFUSED)
+            self.show_error(f"Not sent: {reason}")
+
+    # What the user enters.
+
+    def enter(self, text: str) -> bool:
+        """Send chat, and say whether the input line can be cleared (WEE-12)."""
+        entered = read_input(text)
+        if isinstance(entered, Chat):
+            if not self._send_chat(entered.text):
+                return False
+            self._recall = self._recall.add(text)
+        elif entered is not Entered.NOTHING:
+            self.show_error("Not sent. To send text that starts with /, start it with //")
+            return False
+        return True
+
+    def _send_chat(self, text: str) -> bool:
+        if self.helper is None:
+            self.show_error(f"Not sent: {self._why_no_helper()}")
+            return False
+        messages, number = self._messages.enter()
+        command: dict[str, object] = {"type": "send_chat", "id": number, "text": text}
+        if len(json.dumps(command)) > MAX_LINE:
+            self.show_error("Not sent: it is much too long")
+            return False
+        nick = w.info_get("irc_nick", self.server) or "you"
+        tags = f"{_tag(number)},chut_chat,self_msg,notify_none"
+        prefix = self._print_chat(nick, w.color("chat_nick_self"), _WAITING, tags, text)
+        # Only now, so that a message that cannot be shown is not sent either.
+        self._messages = messages
+        self._prefixes[number] = prefix
+        self.tell(command)
+        return True
+
+    def _why_no_helper(self) -> str:
+        return f"the helper does not run. {_RESTART if self.peer else _NO_PEER}"
+
+    def remember(self, command: str) -> None:
+        """Let the arrow keys bring back a command that WeeChat runs."""
+        self._recall = self._recall.add(command)
+
+    def recall(self, direction: str, current: str) -> str:
+        """Return what an arrow key brings into the input line."""
+        step = self._recall.older if direction == "older" else self._recall.newer
+        self._recall, text = step(current)
+        return text
 
     # IRC.
 
@@ -879,7 +1098,70 @@ class Script:
             self.show_error(f"The server {self.server} has no buffer. A line was not sent")
             return
         self._last_line = time.monotonic()
-        w.command(buffer, f"/quote PRIVMSG {self.peer.nick} :{text}")
+        self._sending = f"PRIVMSG {self.peer.nick} :{text}"
+        try:
+            w.command(buffer, f"/quote {self._sending}")
+        finally:
+            self._sending = None
+
+    # The guard.
+
+    @property
+    def guarded(self) -> frozenset[str]:
+        """The names to which nothing but frames may go."""
+        return self.peer.guarded if self.peer and self._guard else frozenset()
+
+    def stops_command(self, buffer: str, command: str) -> bool:
+        """Say whether a command writes to the peer. WeeChat would show it, although not sent."""
+        if not self.guarded or self._sending:
+            return False
+        server = w.buffer_get_string(buffer, "localvar_server")
+        here = w.buffer_get_string(buffer, "localvar_channel")
+        server, targets = command_targets(command, server, here)
+        # Outside the buffers of IRC there is no server, and WeeChat could choose any.
+        return server in {"", self.server} and not self.guarded.isdisjoint(targets)
+
+    def stops_text(self, buffer: str) -> bool:
+        """Say whether the input line would write to the peer. WeeChat handles each line alone."""
+        if not self.guarded:
+            return False
+        in_query = (
+            w.buffer_get_string(buffer, "localvar_server") == self.server
+            and fold(w.buffer_get_string(buffer, "localvar_channel")) in self.guarded
+        )
+        return any(
+            self.stops_command(buffer, line) if _COMMAND.fullmatch(line) else in_query
+            for line in w.buffer_get_string(buffer, "input").split("\n")
+            if line
+        )
+
+    @staticmethod
+    def hint(buffer: str) -> None:
+        """Say where the user tried to write that nothing was sent."""
+        text = f"Not sent: this would not be encrypted. {_INSTEAD}"
+        w.prnt_date_tags(buffer, 0, "chut_error,notify_none", f"{_symbol('error')}\t{text}")
+
+    def stops_line(self, server: str, line: str) -> bool:
+        """Decide directly before the server, and report what is stopped (WEE-15)."""
+        if server != self.server or not must_stop(line, self.guarded, self._sending):
+            return False
+        # The peer can ask for any number of automatic replies.
+        is_reply = "NOTICE" in line.upper() and ":\x01" in line
+        if not is_reply or self._seldom("automatic reply"):
+            self.show_error(f"A message to your peer was stopped: it was not encrypted. {_INSTEAD}")
+        return True
+
+    def switch_guard(self, *, on: bool) -> None:
+        """Turn the guard on, or off until the script is loaded again."""
+        self._guard = on
+        self.show(
+            "The guard is on"
+            if on
+            else "The guard is off. What you write to your peer outside of the chut buffer is not"
+            " encrypted. Type /chut guard on to turn it on again"
+        )
+
+    # Frames of the peer.
 
     def receive(self, line: str) -> bool:
         """Take a private message that contains a frame. Returns whether to hide it."""
@@ -948,8 +1230,30 @@ class Script:
             case "restart":
                 self.stop_helper()
                 self.start_helper()
-            case _:
-                raise UsageError(f"/chut {request.name} does not exist yet")
+            case "pin":
+                self._check_pin()
+                self._ask({"type": "pin", "fingerprint": request.values[0]})
+            case "replace":
+                self._ask({"type": "pin", "fingerprint": request.values[0]})
+            case "start" | "rekey":
+                self._ask({"type": request.name})
+            case "guard on" | "guard off":
+                self.switch_guard(on=request.name == "guard on")
+
+    def _ask(self, command: dict[str, object]) -> None:
+        if self.helper is None:
+            raise UsageError(f"Not done: {self._why_no_helper()}")
+        self.tell(command)
+
+    def _check_pin(self) -> None:
+        """Refuse a pin that would delete a session, or could do so (WEE-13)."""
+        if self.helper and not self._greeted:
+            raise UsageError("Not done: the helper has not answered yet. Try again")
+        if self._role:
+            raise UsageError(
+                "Not done: a peer is already pinned. Another fingerprint deletes the session. If"
+                " you want that, use /chut pin -replace <fingerprint>"
+            )
 
     def _show_status(self) -> None:
         w.buffer_set(self._buffer(), "display", "1")
@@ -957,8 +1261,18 @@ class Script:
             self.show(_NO_PEER)
             return
         self.show(f"Your fingerprint: {self._fingerprint or 'unknown until the helper runs'}")
-        self.show(f"Peer: {self.peer.nick} on {self.server}")
+        saved = f", saved as {self.peer.saved}" if self.peer.following else ""
+        away = ", offline" if self.peer.away else ""
+        self.show(f"Peer: {self.peer.nick} on {self.server}{saved}{away}")
+        self.show(f"Guard: {'on' if self._guard else 'off. Type /chut guard on'}")
         self.show(f"Helper: {'running' if self.helper else f'stopped. {_RESTART}'}")
+        if not self._greeted:
+            return
+        pinned = f"yes, you are side {self._role}" if self._role else "no. Use /chut pin"
+        self.show(f"Fingerprint of your peer pinned: {pinned}")
+        epoch = "" if self._epoch is None else f", epoch {self._epoch}"
+        self.show(f"Session: {STATES[self._state][1] if self._state else 'unknown'}{epoch}")
+        self.show(f"Waiting messages: {self._messages.waiting}")
 
     def before_upgrade(self) -> None:
         """Leave nothing that WeeChat would write to its file (WEE-8)."""
@@ -975,26 +1289,43 @@ _script = Script()
 # --- What WeeChat calls -----------------------------------------------------------------------
 
 
-def _can_be_frame(line: object) -> bool:
+def _can_be_frame(*arguments: object) -> bool:
+    line = arguments[-1]
     return (b":chut" in line) if isinstance(line, bytes) else (":chut" in str(line))
 
 
-def callback[**P](*, hides_frames: bool = False) -> Callable[[Callable[P, int]], Callable[P, int]]:
+def _is_our_buffer(_data: object, buffer: object, *_rest: object) -> bool:
+    return buffer == w.buffer_search("python", _NAME)
+
+
+def _is_guarding(*_arguments: object) -> bool:
+    return bool(_script.guarded)
+
+
+def _never(*_arguments: object) -> bool:
+    return False
+
+
+def callback[**P](
+    *, eat_if: Callable[..., bool] = _never
+) -> Callable[[Callable[P, int]], Callable[P, int]]:
     """Catch every error. WeeChat would write its message to a log, and that can contain chat.
 
-    With `hides_frames`, a line that can be a frame stays hidden also after an error.
+    After an error, WeeChat goes on with its own handling, unless `eat_if` says for the arguments
+    that this would show a frame, chat in a history, or stopped text as if it was sent.
     """
 
     def decorate(function: Callable[P, int]) -> Callable[P, int]:
         @functools.wraps(function)
         def call(*args: P.args, **kwargs: P.kwargs) -> int:
             try:
-                return function(*args, **kwargs)
+                result = function(*args, **kwargs)
+                _script.refresh_title()
+                return result
             except Exception as error:  # noqa: BLE001
                 with contextlib.suppress(Exception):
                     _script.complain(error)
-                hide = hides_frames and _can_be_frame(args[-1])
-                return w.WEECHAT_RC_OK_EAT if hide else w.WEECHAT_RC_OK
+                return w.WEECHAT_RC_OK_EAT if eat_if(*args) else w.WEECHAT_RC_OK
 
         return call
 
@@ -1012,9 +1343,64 @@ def on_command(_data: str, _buffer: str, arguments: str) -> int:
 
 
 @callback()
-def on_input(_data: str, _buffer: str, _text: str) -> int:
-    """Take text entered in the chut buffer."""
+def on_input(_data: str, _buffer: str, text: str | bytes) -> int:
+    """Take text that a relay or another script gives to the chut buffer."""
+    _script.enter(_as_text(text))
     return w.WEECHAT_RC_OK
+
+
+@callback(eat_if=_is_our_buffer)
+def on_enter(data: str, buffer: str, _command: str) -> int:
+    """Take the input line of the chut buffer, before WeeChat puts it in its history.
+
+    In other buffers, stop what would write to the peer, for the same reason.
+    """
+    text = w.buffer_get_string(buffer, "input")
+    is_chat = _is_our_buffer(data, buffer) and read_input(text) is not Entered.COMMAND
+    if not is_chat and _script.stops_text(buffer):
+        _script.hint(buffer)
+        return w.WEECHAT_RC_OK_EAT
+    if not _is_our_buffer(data, buffer):
+        return w.WEECHAT_RC_OK
+    if not is_chat:
+        _script.remember(text)
+        return w.WEECHAT_RC_OK
+    if _script.enter(text):
+        w.buffer_set(buffer, "input", "")
+    return w.WEECHAT_RC_OK_EAT
+
+
+@callback(eat_if=_is_guarding)
+def on_writing_command(_data: str, buffer: str, command: str) -> int:
+    """Stop a command that writes to the peer, also from an alias or another script."""
+    if _script.stops_command(buffer, command):
+        _script.hint(buffer)
+        return w.WEECHAT_RC_OK_EAT
+    return w.WEECHAT_RC_OK
+
+
+def on_outgoing(_data: str, _modifier: str, server: str, line: str | bytes) -> str | bytes:
+    """Return the line that goes to the server, or nothing to stop it.
+
+    WeeChat would send the line if this failed. So everything is inside `try`.
+    """
+    try:
+        return "" if _script.stops_line(server, _as_text(line)) else line
+    except Exception as error:  # noqa: BLE001
+        with contextlib.suppress(Exception):
+            _script.complain(error)
+        return ""
+
+
+@callback()
+def on_arrow(direction: str, buffer: str, _command: str) -> int:
+    """Go through the script's own history in the chut buffer."""
+    if not _is_our_buffer(direction, buffer):
+        return w.WEECHAT_RC_OK
+    text = _script.recall(direction, w.buffer_get_string(buffer, "input"))
+    w.buffer_set(buffer, "input", text)
+    w.buffer_set(buffer, "input_pos", str(len(text)))
+    return w.WEECHAT_RC_OK_EAT
 
 
 @callback()
@@ -1031,7 +1417,7 @@ def on_helper_input(_data: str, _fd: int) -> int:
     return w.WEECHAT_RC_OK
 
 
-@callback(hides_frames=True)
+@callback(eat_if=_can_be_frame)
 def on_privmsg(_data: str, _signal: str, line: str | bytes) -> int:
     """Take the frames of the peer, and leave everything else to WeeChat."""
     if _can_be_frame(line) and _script.receive(_as_text(line)):
@@ -1126,14 +1512,29 @@ def _main() -> None:
     w.hook_command(
         _NAME,
         "End-to-end encrypted chat with one peer",
-        "peer <server> <nick> || restart",
-        "      : without arguments, shows the status\n"
-        "  peer: sets who your peer is\n"
-        "restart: starts the helper again",
-        "peer %(irc_servers) %(nicks) || restart",
+        "peer <server> <nick> || pin [-replace] <fingerprint> || start || rekey || restart"
+        " || guard on|off",
+        "       : without arguments, shows the status\n"
+        "   peer: sets who your peer is\n"
+        "    pin: trusts the peer with this fingerprint, and no other\n"
+        "  start: starts a new session. Your peer has to do it as well\n"
+        "  rekey: replaces the keys of the session now. This also happens every day\n"
+        "restart: starts the helper again\n"
+        "  guard: stops what is not encrypted on its way to your peer. On after each start\n\n"
+        "In the chut buffer, /me sends an action, and // at the start sends text that starts"
+        " with /.",
+        "peer %(irc_servers) %(nicks) || pin -replace || start || rekey || restart || guard on|off",
         "on_command",
         "",
     )
+    for name in _MESSAGES:
+        w.hook_modifier(f"irc_out1_{name.lower()}", "on_outgoing", "")
+    for name in _WRITING:
+        w.hook_command_run(f"/{name} *", "on_writing_command", "")
+    for action in ["return", "split_return"]:
+        w.hook_command_run(f"/input {action}", "on_enter", "")
+    w.hook_command_run("/input history_previous", "on_arrow", "older")
+    w.hook_command_run("/input history_next", "on_arrow", "newer")
     w.hook_signal("upgrade", "on_upgrade", "")
     _script.load()
 

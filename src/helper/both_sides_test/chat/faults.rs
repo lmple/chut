@@ -122,6 +122,25 @@ fn check(world: &World, from: usize, entered: &BTreeMap<u64, String>) -> Totals 
     totals
 }
 
+/// Checks that a side was told of every epoch once and in order, up to the one it has now.
+/// Returns how many there were, and how often its own update began.
+fn check_epochs(world: &World, side: usize) -> (u64, usize) {
+    let events = &world.sides[side].events;
+    let (mut epoch, mut count) = (1, 0);
+    for event in events {
+        if event["type"] == INSTALLED {
+            epoch = 1;
+        } else if event["type"] == "updated" {
+            epoch += 1;
+            count += 1;
+            assert_eq!(event["epoch"], epoch);
+        }
+    }
+    assert_eq!(world.sides[side].epoch(), epoch);
+    let begun = events.iter().filter(|event| event["state"] == "updating");
+    (count, begun.count())
+}
+
 impl World {
     /// As `numbers`, of a running helper.
     fn numbers(&self, side: usize) -> (u64, u64) {
@@ -146,6 +165,10 @@ struct Round {
     chat: Vec<(u64, usize, usize)>,
     /// When and how long which side loses its IRC connection.
     breaks: Vec<(u64, usize, u64)>,
+    /// When which user asks for new keys.
+    rekeys: Vec<(u64, usize)>,
+    /// How long nothing happens before all this.
+    pause: u64,
 }
 
 fn round() -> impl Strategy<Value = Round> {
@@ -154,11 +177,16 @@ fn round() -> impl Strategy<Value = Round> {
         prop_oneof![1 => Just(None), 1 => [0..540_u64, 0..540].prop_map(Some)],
         proptest::collection::vec((0..700_u64, 0..2_usize, length), 0..12),
         proptest::collection::vec((0..700_u64, 0..2_usize, 1..400_u64), 0..3),
+        proptest::collection::vec((0..700_u64, 0..2_usize), 0..4),
+        // After a day B replaces the keys by itself, once there was chat.
+        prop_oneof![Just(1), Just(24 * 3600)],
     )
-        .prop_map(|(starts, chat, breaks)| Round {
+        .prop_map(|(starts, chat, breaks, rekeys, pause)| Round {
             starts,
             chat,
             breaks,
+            rekeys,
+            pause,
         })
 }
 
@@ -169,6 +197,7 @@ proptest! {
     fn chat_over_a_bad_network_is_shown_once_or_missing(
         faults in faults(),
         is_slow in any::<bool>(),
+        begins_with_a_session in proptest::bool::weighted(0.7),
         rounds in proptest::collection::vec(round(), 1..4),
     ) {
         let root = pair();
@@ -185,13 +214,32 @@ proptest! {
             world.after(delay, side, &send(next_id, &text));
             next_id
         };
-        world.faults = faults;
-        world.random = Random(faults.seed);
         for side in [A, B] {
             world.say(side, &connected());
+            if begins_with_a_session {
+                world.say(side, START);
+            }
         }
-        let last = Round { starts: Some([0, 0]), chat: vec![], breaks: vec![] };
-        for round in rounds.iter().chain([&last]) {
+        world.settle();
+        world.faults = faults;
+        world.random = Random(faults.seed);
+        // At the end there is always a session, whose keys both users replace amid chat.
+        let quiet = Round {
+            starts: Some([0, 0]),
+            chat: vec![],
+            breaks: vec![],
+            rekeys: vec![],
+            pause: 1,
+        };
+        let last = Round {
+            starts: None,
+            chat: vec![(0, A, 50), (1, B, 1500), (20, A, 1500), (90, B, 50), (300, A, 50)],
+            rekeys: vec![(1, B), (30, A), (200, B)],
+            ..quiet.clone()
+        };
+        let mut has_session = begins_with_a_session;
+        for round in rounds.iter().chain([&quiet, &last]) {
+            world.time += Duration::from_secs(round.pause);
             // Commands arrive in the order of their times, and so get their ids.
             let mut chat = round.chat.clone();
             chat.sort_by_key(|(delay, ..)| *delay);
@@ -200,6 +248,9 @@ proptest! {
                 let command = &world.coming.last().unwrap().2;
                 let command: Value = serde_json::from_str(command).unwrap();
                 entered[side].insert(id, command["text"].as_str().unwrap().to_owned());
+            }
+            for (delay, side) in &round.rekeys {
+                world.after(*delay, *side, REKEY);
             }
             for (delay, side, length) in &round.breaks {
                 world.after(*delay, *side, &disconnected());
@@ -211,10 +262,10 @@ proptest! {
                 }
             }
             world.settle();
-            if round.starts.is_some() {
+            has_session |= round.starts.is_some();
+            if has_session {
                 world.assert_connected();
             }
-            world.time += Duration::from_secs(1);
         }
 
         // One more message shows whether anything is missing at the end.
@@ -228,11 +279,18 @@ proptest! {
         world.settle();
         for side in [A, B] {
             println!("{:?}", check(&world, side, &entered[side]));
+            println!("{:?}", check_epochs(&world, side));
         }
         for event in world.sides.iter().flat_map(|side| &side.events) {
             let expected =
                 ["unconfirmed", "rejected_message", "unknown_session", "unclean_stop"];
-            let is_expected = expected.iter().any(|code| event["code"] == *code);
+            // A request without a session, or while a start or an update is open.
+            let is_refused = event["code"] == "refused"
+                && ["no session", "start command is open", "in progress"]
+                    .iter()
+                    .any(|reason| event["message"].as_str().unwrap().contains(reason));
+            let is_expected =
+                is_refused || expected.iter().any(|code| event["code"] == *code);
             prop_assert!(event["type"] != "error" || is_expected, "{event}");
         }
     }
@@ -242,7 +300,7 @@ const CHILD: &str = "helper::both_sides_test::child_talks";
 
 /// Kills `side` at the `stop_at`th point while it carries out `commands` in a copy of the
 /// state. Returns whether it has finished before, the copy, and what it has printed.
-fn killed(
+pub(super) fn killed(
     root: &Path,
     side: usize,
     commands: &[String],

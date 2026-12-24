@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+use chut::frame::{Room, parse, split};
 use rusqlite::types::Value as Column;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -238,6 +239,23 @@ fn sent(printed: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// The same messages with another last byte, in valid lines, so that decryption refuses them.
+fn changed(lines: &[String]) -> Vec<String> {
+    let frames: Vec<_> = lines
+        .iter()
+        .map(|line| parse(line).unwrap().unwrap())
+        .collect();
+    let messages = frames.chunk_by(|one, next| one.id == next.id);
+    messages
+        .flat_map(|frames| {
+            let mut message: Vec<u8> = frames.iter().flat_map(|f| f.payload.clone()).collect();
+            *message.last_mut().unwrap() ^= 1;
+            split(&message, Room::new(None, "peer").unwrap()).unwrap()
+        })
+        .map(|line| line.as_str().to_owned())
+        .collect()
+}
+
 /// All that is printed, without the chat that the user is meant to see.
 fn without_chat(printed: &[u8]) -> Vec<u8> {
     printed
@@ -271,6 +289,7 @@ fn no_key_and_no_chat_of_a_session_is_printed_or_kept() {
         r#"{"type":"irc_state","connected":true,"target":"peer","prefix_len":null}"#;
     const START: &str = r#"{"type":"start"}"#;
     const STATUS: &str = r#"{"type":"status"}"#;
+    const REKEY: &str = r#"{"type":"rekey"}"#;
 
     let root = tempfile::tempdir().unwrap();
     let mut states = ["one", "two"].map(|name| root.path().join(name));
@@ -352,6 +371,33 @@ fn no_key_and_no_chat_of_a_session_is_printed_or_kept() {
         }
     }
 
+    // Both users replace the keys. Each step comes also with messages that somebody has
+    // changed, and at the end there is chat with the new keys.
+    let secrets_of = |side: usize| HashSet::<Vec<u8>>::from_iter(stored(&states[side], is_secret));
+    for first in [1, 0] {
+        let old = [secrets_of(0), secrets_of(1)];
+        let mut side = first;
+        let mut lines = sent(&turn(side, &[REKEY], &[]));
+        let waiting = secrets_of(side).difference(&old[side]).count();
+        assert!(waiting > 0, "the new keys are not found");
+        let mut is_updated = [false; 2];
+        while !lines.is_empty() {
+            side = 1 - side;
+            turn(side, &[], &changed(&lines));
+            let printed = turn(side, &[], &lines);
+            is_updated[side] |= String::from_utf8_lossy(&printed).contains(r#""type":"updated""#);
+            lines = sent(&printed);
+        }
+        assert_eq!(is_updated, [true; 2]);
+        for (side, old) in old.iter().enumerate() {
+            let new = secrets_of(side).difference(old).count();
+            println!("{waiting} new secrets while it waits, {new} after it");
+            assert!(new > 10);
+        }
+        let lines = sent(&turn(first, &[&chat[1]], &[]));
+        assert!(leaks(&turn(1 - first, &[], &lines), &[texts[1].into()]));
+    }
+
     // What is refused, with a session on both sides.
     turn(0, &[], &[ack]);
     turn(0, &[], &offer);
@@ -378,10 +424,8 @@ fn no_key_and_no_chat_of_a_session_is_printed_or_kept() {
     assert!(secrets.len() > 30);
     // The search does find a key in the lines, if it is a public one.
     assert!(leaks(&all, &public));
-    for secret in secrets {
-        // Which one it is does not matter, only that the message does not repeat it.
-        assert!(!leaks(&all, &[secret]), "a secret is printed");
-    }
+    // Which one it is does not matter, only that the message does not repeat it.
+    assert!(!leaks(&all, &secrets), "a secret is printed");
     assert!(!text.contains(&digits[..18]) && !text.contains(&other[..18]));
 
     // The search does find chat where it belongs.

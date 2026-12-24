@@ -137,7 +137,11 @@ impl Side {
         self.status()["state"].clone()
     }
 
-    /// The control message and the acknowledgement that are saved.
+    fn epoch(&self) -> Value {
+        self.status()["epoch"].clone()
+    }
+
+    /// The control message, the acknowledgement and the update that are saved.
     fn saved(&self) -> Vec<Vec<u8>> {
         messages(&self.running.store)
     }
@@ -151,11 +155,11 @@ impl Side {
 }
 
 fn messages(store: &Store) -> Vec<Vec<u8>> {
-    let sql = "SELECT control, ack FROM session";
-    let (control, ack): (Option<_>, Option<_>) = store
-        .read(|store| store.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?))))
+    let sql = "SELECT control, ack, rekeying FROM session";
+    let messages: [Option<_>; 3] = store
+        .read(|store| store.query_row(sql, [], |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?])))
         .unwrap();
-    control.into_iter().chain(ack).collect()
+    messages.into_iter().flatten().collect()
 }
 
 fn lines_of(message: &[u8]) -> Vec<String> {
@@ -365,6 +369,7 @@ impl World {
         let [a, b] = [A, B].map(|side| self.sides[side].current());
         assert!(a.is_some());
         assert_eq!(a, b);
+        assert_eq!(self.sides[A].epoch(), self.sides[B].epoch());
     }
 }
 
@@ -510,8 +515,9 @@ struct Counts {
 }
 
 /// Kills `side` everywhere while it carries out `commands`. Each time, nothing may be
-/// sent that is not saved, and both sides must reach the same session afterwards.
-fn kill_everywhere(root: &Path, side: usize, commands: &[String]) -> Counts {
+/// sent that is not saved, and both sides must reach the same session afterwards, with one of
+/// these epochs: the first if the step was not saved, and otherwise the second.
+fn kill_everywhere(root: &Path, side: usize, commands: &[String], epochs: [u64; 2]) -> Counts {
     let saved = |root: &Path| messages(&Store::open(&root.join(NAMES[side])).unwrap());
     let before = saved(root);
     let mut counts = Counts::default();
@@ -562,6 +568,16 @@ fn kill_everywhere(root: &Path, side: usize, commands: &[String]) -> Counts {
         }
         world.settle();
         world.assert_connected();
+        let epoch = epochs[usize::from(after != before)];
+        assert_eq!(world.sides[A].epoch(), epoch, "stop {stop_at}");
+        // The same epoch means the same keys.
+        for side in [A, B] {
+            world.say(side, &chat::send(1, "hi"));
+        }
+        world.settle();
+        for side in [A, B] {
+            assert_eq!(world.chat(side), [chat::shown(1, "hi")], "stop {stop_at}");
+        }
         if finished {
             return counts;
         }
@@ -596,7 +612,7 @@ fn start() -> Vec<String> {
 
 #[test]
 fn b_can_be_killed_while_it_starts() {
-    let counts = kill_everywhere(pair().path(), B, &start());
+    let counts = kill_everywhere(pair().path(), B, &start(), [1, 1]);
     println!("{counts:?}");
     assert!(
         counts.old > 5 && counts.unsent > 0 && counts.partly == 10,
@@ -614,7 +630,7 @@ fn a_can_be_killed_while_it_answers() {
         } else {
             commands.push(START.to_owned());
         }
-        let counts = kill_everywhere(root.path(), A, &commands);
+        let counts = kill_everywhere(root.path(), A, &commands, [1, 1]);
         println!("{counts:?}");
         assert!(
             counts.old > 5 && counts.unsent > 0 && counts.partly == 16,
@@ -630,7 +646,7 @@ fn either_can_be_killed_while_it_installs_the_session() {
     let offer = act(root.path(), B, &start());
     let welcome = act(root.path(), A, &arrival(&offer));
 
-    let counts = kill_everywhere(root.path(), B, &arrival(&welcome));
+    let counts = kill_everywhere(root.path(), B, &arrival(&welcome), [1, 1]);
     println!("{counts:?}");
     assert!(
         counts.old > 5 && counts.unsent > 0 && counts.complete > 0,
@@ -638,7 +654,7 @@ fn either_can_be_killed_while_it_installs_the_session() {
     );
 
     let ack = act(root.path(), B, &arrival(&welcome));
-    let counts = kill_everywhere(root.path(), A, &arrival(&ack));
+    let counts = kill_everywhere(root.path(), A, &arrival(&ack), [1, 1]);
     println!("{counts:?}");
     assert!(counts.old > 5 && counts.complete > 0, "{counts:?}");
 }

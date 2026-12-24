@@ -11,7 +11,7 @@ const TWELVE_LINES: usize = 2900;
 /// The number of lines of an offer.
 const OFFER: usize = 11;
 
-fn send(id: u64, text: &str) -> String {
+pub(super) fn send(id: u64, text: &str) -> String {
     json!({"type": "send_chat", "id": id, "text": text}).to_string()
 }
 
@@ -23,7 +23,7 @@ fn status(id: u64, status: &str) -> (u64, String) {
     (id, status.to_owned())
 }
 
-fn shown(seq: u64, text: &str) -> Value {
+pub(super) fn shown(seq: u64, text: &str) -> Value {
     json!({"type": "chat", "seq": seq, "text": text, "late": false})
 }
 
@@ -91,7 +91,7 @@ impl World {
     }
 
     /// Chat that is shown, and gaps.
-    fn chat(&self, side: usize) -> Vec<Value> {
+    pub(super) fn chat(&self, side: usize) -> Vec<Value> {
         let events = self.sides[side].events.iter();
         events
             .filter(|event| ["chat", "gap"].contains(&event["type"].as_str().unwrap()))

@@ -31,10 +31,10 @@ removed once to see that a test fails.
 
 ## 5. Both sides together
 
-- [ ] 5.1 Add updates to the random networks with chat, starts and crashes; verify that both sides end in the same epoch and that shown and missing messages still add up
-- [ ] 5.2 Kill either helper at every write during an update; verify that nothing is sent before it is saved, and that both sides reach the same epoch
-- [ ] 5.3 Flood both sides with old, changed and repeated proposals and commits; verify that the state stays the same, and search all output for the keys of every epoch
-- [ ] 5.4 Verify `./check.sh` in a clean copy with only the jar and the fetched crates added, and that every row of D10 has a passing test
+- [x] 5.1 Add updates to the random networks with chat, starts and crashes; verify that both sides end in the same epoch and that shown and missing messages still add up
+- [x] 5.2 Kill either helper at every write during an update; verify that nothing is sent before it is saved, and that both sides reach the same epoch
+- [x] 5.3 Flood both sides with old, changed and repeated proposals and commits; verify that the state stays the same, and search all output for the keys of every epoch
+- [x] 5.4 Verify `./check.sh` in a clean copy with only the jar and the fetched crates added, and that every row of D10 has a passing test
 
 ## Workflow follow-up
 

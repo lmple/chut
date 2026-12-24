@@ -1,5 +1,6 @@
 //! Replacing the keys: when it happens by itself, what is told, and how chat waits.
 
+use super::faults::killed;
 use super::*;
 use crate::helper::tests::{EndsLater, Output, at};
 
@@ -396,4 +397,220 @@ fn chat_with_the_new_keys_confirms_the_update_and_is_shown_after_it() {
     ];
     assert_eq!(world.sides[A].events, expected);
     assert_eq!(world.deadline(A), None);
+}
+
+/// Two sides with a session, and what B sends to replace the keys.
+fn proposed() -> (TempDir, Vec<u8>) {
+    let root = pair();
+    drop(World::ready(root.path(), pace()));
+    let proposal = act(root.path(), B, &rekey());
+    (root, proposal)
+}
+
+fn rekey() -> Vec<String> {
+    vec![connected(), REKEY.to_owned()]
+}
+
+#[test]
+fn either_can_be_killed_while_it_begins_an_update() {
+    for (side, partly) in [(B, 5), (A, 15)] {
+        let root = pair();
+        drop(World::ready(root.path(), pace()));
+        // If it was not saved, the user sees the old state, and nothing goes on.
+        let counts = kill_everywhere(root.path(), side, &rekey(), [1, 2]);
+        println!("{counts:?}");
+        assert!(counts.old > 5 && counts.unsent > 0 && counts.partly == partly);
+        assert!(counts.complete > 0);
+    }
+}
+
+#[test]
+fn either_can_be_killed_while_it_goes_on_with_an_update() {
+    let (root, proposal) = proposed();
+    let counts = kill_everywhere(root.path(), A, &arrival(&proposal), [2, 2]);
+    println!("{counts:?}");
+    assert!(counts.old > 5 && counts.unsent > 0 && counts.partly == 15);
+
+    let commit = act(root.path(), A, &arrival(&proposal));
+    let counts = kill_everywhere(root.path(), B, &arrival(&commit), [2, 2]);
+    println!("{counts:?}");
+    assert!(counts.old > 5 && counts.unsent > 0 && counts.complete > 0);
+
+    let ack = act(root.path(), B, &arrival(&commit));
+    let counts = kill_everywhere(root.path(), A, &arrival(&ack), [2, 2]);
+    println!("{counts:?}");
+    assert!(counts.old > 5 && counts.complete > 0);
+}
+
+/// Both users ask at the same time, so B proposes again after A's own commit.
+#[test]
+fn b_can_be_killed_while_two_updates_cross() {
+    let (root, _) = proposed();
+    let commit = act(root.path(), A, &rekey());
+    let counts = kill_everywhere(root.path(), B, &arrival(&commit), [3, 3]);
+    println!("{counts:?}");
+    // One line is the acknowledgement, and the new proposal has 6.
+    assert!(counts.old > 5 && counts.unsent > 0 && counts.partly == 6);
+}
+
+/// B has A's commit, but A knows it only from the proposal that follows.
+#[test]
+fn a_can_be_killed_while_a_proposal_confirms_its_commit() {
+    let root = pair();
+    drop(World::ready(root.path(), pace()));
+    let commit = act(root.path(), A, &rekey());
+    act(root.path(), B, &arrival(&commit));
+    let proposal = act(root.path(), B, &rekey());
+    let counts = kill_everywhere(root.path(), A, &arrival(&proposal), [3, 3]);
+    println!("{counts:?}");
+    // The pace allows 20 lines at once, and 16 of them go to the commit before.
+    assert!(counts.old > 5 && counts.unsent > 0 && counts.partly == 5);
+}
+
+/// API-12: what was saved, but not reported, is seen in the status.
+#[test]
+fn a_kill_before_the_report_leaves_the_new_epoch_in_the_status() {
+    let (root, proposal) = proposed();
+    let commit = act(root.path(), A, &arrival(&proposal));
+    let copy_for_a = copy(root.path());
+    let ack = act(copy_for_a.path(), B, &arrival(&commit));
+    for (root, side, message) in [(&root, B, commit), (&copy_for_a, A, ack)] {
+        let mut unreported = 0;
+        for stop_at in 1.. {
+            let commands = arrival(&message);
+            let (finished, copy, printed) = killed(root.path(), side, &commands, stop_at);
+            let is_reported = sorted(&printed).1.contains(&updated(2));
+            let mut world = World::new(copy.path(), NONE);
+            let is_saved = world.sides[side].state() == "active";
+            assert!(
+                is_saved || !is_reported,
+                "stop {stop_at}: told, but not saved"
+            );
+            if is_saved {
+                assert_eq!(world.sides[side].status(), session("active", 2));
+            }
+            if is_saved && !is_reported {
+                unreported += 1;
+                world.collect(side);
+                assert_eq!(world.errors(side), ["unclean_stop"]);
+                // It comes again, because nobody knows that it has arrived.
+                for command in &commands {
+                    world.say(side, command);
+                }
+                assert!(!world.sides[side].events.contains(&updated(2)));
+            }
+            if finished {
+                break;
+            }
+        }
+        println!("{unreported} unreported");
+        assert!(unreported > 0);
+    }
+}
+
+/// The bytes of the message that these lines carry.
+fn joined(lines: &[String]) -> Vec<u8> {
+    let payload = |line: &String| parse(line).unwrap().unwrap().payload;
+    lines.iter().flat_map(payload).collect()
+}
+
+/// ERR-5 and ERR-9. Sends every one of these messages to a side 200 times, and changed in 200
+/// places. Nothing may change, and the user sees each code once.
+fn flood(world: &mut World, side: usize, messages: &[&[u8]]) {
+    let before = world.file(side);
+    world.sides[side].events.clear();
+    for message in messages {
+        let lines = lines_of(message);
+        for i in 0..200 {
+            let mut changed = message.to_vec();
+            // The first bytes say what it is, and to which session and epoch it belongs.
+            let at = if i < 100 { i } else { i * 7919 % changed.len() };
+            changed[at] ^= 1 << (i % 8);
+            for line in lines.iter().chain(&lines_of(&changed)) {
+                world.say(side, &irc_line(line));
+            }
+        }
+        assert!(world.file(side) == before);
+    }
+    let events = &world.sides[side].events;
+    let mut codes: Vec<String> = events
+        .iter()
+        .map(|event| event["code"].to_string())
+        .collect();
+    assert!(
+        events.iter().all(|event| event["type"] == "error"),
+        "{events:?}"
+    );
+    let count = codes.len();
+    codes.sort();
+    codes.dedup();
+    assert_eq!(codes.len(), count, "one report for each code");
+    println!("{codes:?}");
+}
+
+#[test]
+fn a_flood_of_old_and_changed_updates_changes_nothing() {
+    let root = pair();
+    let mut world = World::ready(root.path(), pace());
+    world.say(B, REKEY);
+    world.settle();
+    let old_proposal = joined(&world.sent[..6]);
+    let old_commit = joined(&world.sent[6..22]);
+    world.time += Duration::from_secs(100);
+    world.forget();
+
+    // The next proposal does not arrive, but only changed ones and an old one.
+    world.say(B, REKEY);
+    let proposal = joined(&world.sent);
+    world.coming.clear();
+    let changed_only = |message: &[u8]| {
+        let mut changed = message.to_vec();
+        *changed.last_mut().unwrap() ^= 1;
+        changed
+    };
+    flood(&mut world, A, &[&old_proposal, &changed_only(&proposal)]);
+    assert!(world.sides[A].lines.is_empty(), "A answers");
+    for line in lines_of(&proposal) {
+        world.say(A, &irc_line(&line));
+    }
+    assert_eq!(world.sides[A].epoch(), 3);
+
+    // The same with the commit that answers it.
+    let commit = joined(&world.sides[A].lines);
+    world.coming.clear();
+    world.sides[B].lines.clear();
+    flood(&mut world, B, &[&old_commit, &changed_only(&commit)]);
+    // Only the acknowledgement of the last commit, because that comes again if it was lost.
+    assert_eq!(world.sides[B].lines.len(), 1);
+    assert_eq!(world.sides[B].status(), session("updating", 2));
+    for line in lines_of(&commit) {
+        world.say(B, &irc_line(&line));
+    }
+    assert_eq!(world.sides[B].status(), session("active", 3));
+    world.settle();
+    world.assert_connected();
+
+    // Both are known now. B acknowledges the newest commit again, but not every time.
+    world.time += Duration::from_secs(100);
+    world.forget();
+    for (side, message) in [
+        (A, &old_proposal),
+        (A, &proposal),
+        (B, &old_commit),
+        (B, &commit),
+    ] {
+        for line in lines_of(message) {
+            world.say(side, &irc_line(&line));
+        }
+        // This happens without any attacker, so the user is not told.
+        assert!(world.sides[side].events.is_empty());
+    }
+    flood(&mut world, A, &[&old_proposal, &proposal]);
+    flood(&mut world, B, &[&old_commit, &commit]);
+    assert!(world.sides[A].lines.is_empty(), "A answers");
+    assert_eq!(world.sides[B].lines.len(), 1);
+    world.say(A, &send(1, "hi"));
+    world.settle();
+    world.assert_connected();
+    assert_eq!(world.chat(B), [shown(1, "hi")]);
 }

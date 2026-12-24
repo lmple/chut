@@ -20,7 +20,7 @@ CONSTANTS
 VARIABLES
   mem,      \* mem[p]: the session state of p's helper
   saved,    \* saved[p]: the same, on disk
-  queue,    \* queue[p]: chat waiting for a control message to be confirmed
+  queue,    \* queue[p]: chat not encrypted yet
   unsent,   \* unsent[p]: encrypted messages not handed to IRC yet
   net,      \* every message ever sent; the attacker delivers any, at any time
   asked,    \* asked[p]: start commands p's user has run
@@ -187,17 +187,16 @@ Encrypt(p, c) ==
   /\ Save(p, [mem[p] EXCEPT !.cur = Sent(@)])
   /\ Later(p, App(p, mem[p].cur, c))
 
+\* Chat always goes through the queue. How long it stays there is open: IRC may be
+\* disconnected, or lines may be waiting for the sending speed.
 EnterChat(p) ==
   LET c == count.chat + 1 IN
   /\ count.chat < MaxChats
   /\ count' = [count EXCEPT !.chat = c]
-  /\ \/ /\ Paused(p)
+  /\ \/ /\ mem[p].cur # NoSession \/ mem[p].starting
         /\ Len(queue[p]) < MaxQueue \/ Bug = "no queue limit"
         /\ queue' = [queue EXCEPT ![p] = Append(@, c)]
         /\ UNCHANGED <<mem, saved, unsent, net>>
-     \/ /\ ~Paused(p) /\ mem[p].cur # NoSession /\ queue[p] = <<>>
-        /\ Encrypt(p, c)
-        /\ UNCHANGED <<queue, net>>
      \/ /\ Bug = "plaintext" /\ ~Paused(p) /\ mem[p].cur = NoSession
         /\ net' = net \cup {Plain(p, c)}
         /\ UNCHANGED <<mem, saved, queue, unsent>>
@@ -279,7 +278,8 @@ Lose(p) ==
   /\ UNCHANGED <<net, asked, installs, shown, clock>>
 
 \* p's waiting offer or Welcome is too old. It may expire at any time, because the
-\* model does not know dates. count.back remembers the update B took up again.
+\* model does not know dates. count.back remembers the update B took up again. If no
+\* session is left, nothing would ever send the queued chat, so it is refused.
 Expire(p) ==
   /\ RepairsLeft
   /\ mem[p].out.type \in {"offer", "welcome"}
@@ -287,7 +287,9 @@ Expire(p) ==
                             !.out = mem[p].held, !.held = NoMsg])
   /\ count' = [count EXCEPT !.expire = @ + 1,
                             !.back = IF p = "B" THEN mem[p].held.n ELSE @]
-  /\ UNCHANGED <<queue, unsent, net, asked, installs, shown, clock>>
+  /\ queue' = IF mem[p].cur = NoSession /\ Bug # "queue kept"
+              THEN [queue EXCEPT ![p] = <<>>] ELSE queue
+  /\ UNCHANGED <<unsent, net, asked, installs, shown, clock>>
 
 SaveLate(p) ==
   /\ Bug = "send first"
@@ -487,6 +489,10 @@ AtMostOnce == \A p \in Peers : \A c \in 1..MaxChats : shown[p][c] <= 1
 \* INV-5. The window of accepted counters is a Rust test.
 BoundedBuffers == \A p \in Peers : Len(queue[p]) <= MaxQueue
 
+\* Queued chat has a session to go to, or a start command that may bring one.
+NoStrandedChat ==
+  \A p \in Peers : queue[p] # <<>> => mem[p].cur # NoSession \/ mem[p].starting
+
 \* The offer or Welcome that is sent again and again belongs to the start command that
 \* is open, and is the one whose answer will be accepted.
 ControlMatchesState ==
@@ -537,6 +543,16 @@ NeverLateChat ==
   ~\E p \in Peers : mem[p].cur.rcvdPast # {} /\ \E m \in net :
       /\ m.type = "app" /\ m.chat # 0 /\ m.by = Other(p) /\ m.gid = mem[p].cur.gid
       /\ m.hist = PastHist(mem[p].cur) /\ shown[p][m.chat] = 1
+
+\* A queued chat m in one session, and B showed it in the next. A had sent e in the old
+\* session before it queued m, because the queue holds one message. B sent d there after
+\* that, and A never installs a session before B does.
+NeverQueuedAcross ==
+  ~\E e, m, d \in net :
+      /\ e.type = "app" /\ m.type = "app" /\ d.type = "app"
+      /\ e.by = "A" /\ m.by = "A" /\ d.by = "B"
+      /\ 0 < e.chat /\ e.chat < m.chat /\ m.chat < d.chat
+      /\ e.gid = d.gid /\ d.gid < m.gid /\ shown["B"][m.chat] = 1
 
 \* A second session has replaced the first on both sides.
 NeverReplaced == ~(InSync /\ installs["A"] = 2)

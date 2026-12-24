@@ -6,8 +6,8 @@ removed once to see that a test fails.
 
 ## 1. Model
 
-- [ ] 1.1 Let `EnterChat` only queue, let `Expire` empty a queue that has no session, and add `NoStrandedChat` (D9); verify with TLC that every property still holds in every configuration
-- [ ] 1.2 Add the broken variant and the reachability check of D9; verify that TLC finds the violation and reaches the state; update `formal/README.md` with the new state counts
+- [x] 1.1 Let `EnterChat` only queue, let `Expire` empty a queue that has no session, and add `NoStrandedChat` (D9); verify with TLC that every property still holds in every configuration
+- [x] 1.2 Add the broken variant and the reachability check of D9; verify that TLC finds the violation and reaches the state; update `formal/README.md` with the new state counts
 
 ## 2. MLS and database
 

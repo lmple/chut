@@ -6,7 +6,8 @@ as ideal, so it says nothing about the secrecy of MLS. What it leaves out, and w
 it is built this way, is in D9 to D11 of
 `openspec/changes/archive/2026-12-23-session-protocol/design.md`. Expiry and the repeated
 start command are in D9 and D11 of
-`openspec/changes/archive/2026-12-23-session-start/design.md`.
+`openspec/changes/archive/2026-12-23-session-start/design.md`, and the chat queue in D9 of
+`openspec/changes/chat/design.md`.
 
 | File | Content |
 |---|---|
@@ -31,33 +32,34 @@ Safety, all with `MaxForged` 2, and `MaxQueue` 1:
 
 | Configuration | Starts | Chats | Updates | Crashes | State losses | Repairs | Distinct states | Depth | Time |
 |---|---|---|---|---|---|---|---|---|---|
-| `Session.cfg` | 2 | 2 | 2 | 0 | 0 | 0 | 4,769,161 | 43 | 107 s |
-| `SessionStarts.cfg` | 3 | 1 | 1 | 0 | 0 | 0 | 189,825 | 40 | 5 s |
-| `SessionCrash.cfg` | 1 | 2 | 2 | 2 | 0 | 0 | 1,271,701 | 35 | 23 s |
-| `SessionLoss.cfg` | 2 | 1 | 2 | 1 | 1 | 0 | 8,062,482 | 43 | 185 s |
-| `SessionLosses.cfg` | 3 | 0 | 1 | 0 | 2 | 0 | 3,336,778 | 48 | 46 s |
-| `SessionExpiry.cfg` | 2 | 0 | 2 | 0 | 0 | 2 | 2,582,787 | 43 | 56 s |
-| `SessionExpiryFaults.cfg` | 2 | 0 | 1 | 1 | 1 | 1 | 687,962 | 38 | 13 s |
-| by hand | 2 | 1 | 1 | 1 | 1 | 1 | 9,132,644 | 41 | 176 s |
+| `Session.cfg` | 2 | 2 | 2 | 0 | 0 | 0 | 4,818,560 | 43 | 102 s |
+| `SessionStarts.cfg` | 3 | 1 | 1 | 0 | 0 | 0 | 189,825 | 40 | 4 s |
+| `SessionCrash.cfg` | 1 | 2 | 2 | 2 | 0 | 0 | 1,298,264 | 36 | 33 s |
+| `SessionLoss.cfg` | 2 | 1 | 2 | 1 | 1 | 0 | 8,066,230 | 44 | 136 s |
+| `SessionLosses.cfg` | 3 | 0 | 1 | 0 | 2 | 0 | 3,336,778 | 48 | 51 s |
+| `SessionExpiry.cfg` | 2 | 0 | 2 | 0 | 0 | 2 | 2,582,787 | 43 | 60 s |
+| `SessionExpiryChat.cfg` | 2 | 2 | 1 | 0 | 0 | 1 | 3,649,856 | 39 | 78 s |
+| `SessionExpiryFaults.cfg` | 2 | 0 | 1 | 1 | 1 | 1 | 687,962 | 38 | 12 s |
+| by hand | 2 | 1 | 1 | 1 | 1 | 1 | 9,136,326 | 42 | 161 s |
 
 The last run is `SessionExpiryFaults.cfg` with `MaxChats` 1.
 
 Properties: `TypeOK`, `NoPlaintextOnWire` (INV-1), `ConsentBeforeInstall` and
 `PinnedPeerOnly` (INV-2), `PersistBeforeSend` and `NoKeyReuse` (INV-3),
 `AuthBeforeChange` (INV-4), `AtMostOnce` and `BoundedBuffers` (INV-5),
-`OnlyACommits`, `SameEpochSameState`, `EpochLead`, `ControlMatchesState`.
+`NoStrandedChat`, `OnlyACommits`, `SameEpochSameState`, `EpochLead`, `ControlMatchesState`.
 
 Liveness (`Convergence`), without chat or invented messages; the attacker still
 replays everything:
 
 | Configuration | Starts | Unneeded starts | Updates | Crashes | State losses | Repairs | Distinct states | Depth | Time |
 |---|---|---|---|---|---|---|---|---|---|
-| `LiveUpdate.cfg` | 2 | 0 | 2 | 2 | 0 | 0 | 61,222 | 29 | 8 s |
-| `LiveLoss.cfg` | 4 | 0 | 1 | 1 | 1 | 0 | 112,960 | 32 | 11 s |
-| `LiveLosses.cfg` | 5 | 0 | 0 | 0 | 2 | 0 | 185,952 | 37 | 17 s |
+| `LiveUpdate.cfg` | 2 | 0 | 2 | 2 | 0 | 0 | 61,222 | 29 | 9 s |
+| `LiveLoss.cfg` | 4 | 0 | 1 | 1 | 1 | 0 | 112,960 | 32 | 14 s |
+| `LiveLosses.cfg` | 5 | 0 | 0 | 0 | 2 | 0 | 185,952 | 37 | 22 s |
 | `LiveRestart.cfg` | 4 | 1 | 0 | 0 | 1 | 0 | 68,386 | 34 | 7 s |
-| `LiveExpiry.cfg` | 4 | 0 | 0 | 0 | 0 | 2 | 95,590 | 32 | 9 s |
-| `LiveExpiryLoss.cfg` | 4 | 0 | 0 | 0 | 1 | 1 | 273,678 | 36 | 26 s |
+| `LiveExpiry.cfg` | 4 | 0 | 0 | 0 | 0 | 2 | 95,590 | 32 | 12 s |
+| `LiveExpiryLoss.cfg` | 4 | 0 | 0 | 0 | 1 | 1 | 273,678 | 36 | 33 s |
 | `LiveExpiryUpdate.cfg` | 4 | 0 | 1 | 0 | 0 | 1 | 25,590 | 30 | 3 s |
 | by hand, before Repairs existed | 4 | 1 | 1 | 1 | 1 | 0 | 3,461,620 | 43 | 545 s |
 
@@ -84,7 +86,8 @@ cause a wrong state.
   proof. A fault that needs three updates in one session would be missed.
 - **All cryptography**, including that OpenMLS behaves as the model assumes.
 - **Atomic saves.** The model assumes them; the code has to provide them.
-- **Not modelled:** fragments and reassembly, dates and throttling (an
+- **Not modelled:** IRC lines and their order, sequence numbers and gaps of chat, the
+  window of accepted messages, padding, a new pin, fragments and reassembly, dates and throttling (an
   offer or Welcome may expire, or be replaced, at any moment), the JSON protocol, the PSK,
   the suite, group membership, limits on message counters,
   file permissions and logs (INV-6), a crash between saving and showing a received

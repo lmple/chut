@@ -56,7 +56,7 @@ The helper SHALL emit only these events: `hello`, `send_line` (text), `chat` (se
 - **THEN** `created` lets the script show the user that the offer is 3 days old
 
 ### Requirement: API-5 Session states
-The `state` of a `session` event SHALL be one of `none`, `waiting_for_offer` (A has started), `offered` (B has started), `welcoming` (A awaits confirmation), `active` or `updating`. `epoch` SHALL be that of the installed session, also while a new one is being started, or null if there is none. `chat_paused` MUST be true whenever chat would be queued rather than sent. Supports INV-1.
+The `state` of a `session` event SHALL be one of `none`, `waiting_for_offer` (A has started), `offered` (B has started), `welcoming` (A awaits confirmation), `active` or `updating`. `epoch` SHALL be that of the installed session, also while a new one is being started, or null if there is none. `chat_paused` MUST be true while a start command or a control message holds chat back, whatever the state of IRC. Supports INV-1.
 
 #### Scenario: Update in progress
 - **WHEN** B has proposed an update
@@ -66,6 +66,10 @@ The `state` of a `session` event SHALL be one of `none`, `waiting_for_offer` (A 
 - **WHEN** a session is active and its user runs start
 - **THEN** `state` shows the progress of the new session, `epoch` is still that of the old one, and `chat_paused` is true
 
+#### Scenario: IRC disconnected
+- **WHEN** a session is active and IRC is disconnected
+- **THEN** `chat_paused` stays false, and only `chat_status` says that chat is queued
+
 ### Requirement: API-6 Only frames reach IRC
 `send_line` SHALL be the only event whose text is meant for IRC, and its text MUST always be a valid frame. No other event, and no error, may be sent to IRC. Supports INV-1.
 
@@ -74,11 +78,23 @@ The `state` of a `session` event SHALL be one of `none`, `waiting_for_offer` (A 
 - **THEN** the helper answers with `chat_status` `refused` and emits no `send_line`
 
 ### Requirement: API-7 Chat status
-Each `send_chat` SHALL be answered with `chat_status` for its id: `queued` if it has to wait, `sent` when its last line has been handed over, or `refused` with a reason. `sent` MUST NOT be described as delivered. If the helper exits, the script SHALL report every id that is neither sent nor refused as possibly not sent. Supports INV-1.
+Each `send_chat` SHALL be answered with `chat_status` for its id: `refused` with a reason, `sent` when its last line has been handed over, or first `queued` with a reason if that cannot happen at once. A queued message MUST later become `sent` or `refused`. `sent` MUST NOT be described as delivered. If the helper exits, the script SHALL report every id that is neither sent nor refused as possibly not sent. Supports INV-1.
 
 #### Scenario: Helper crashes with queued chat
 - **WHEN** the helper exits while two messages are queued
 - **THEN** the script reports both as possibly not sent and does not send them itself
+
+#### Scenario: Short message on an idle connection
+- **WHEN** a message that fits in one line is entered in an active session
+- **THEN** its line is handed over and `sent` is the only status
+
+#### Scenario: Message of many lines
+- **WHEN** a message needs 12 lines and 4 can be sent at once
+- **THEN** it is reported as `queued`, and as `sent` after the twelfth line
+
+#### Scenario: Encryption fails
+- **WHEN** a queued message cannot be encrypted when its turn comes
+- **THEN** it is reported as `refused`, no line of it is sent, and the next one follows
 
 ### Requirement: API-8 No secrets on the interface
 Private keys, the PSK and session state SHALL never appear in any command, event, argument or environment variable. The PSK MUST be read from a file with mode 0600. Chat text appears only in `send_chat` and `chat`. Supports INV-6.

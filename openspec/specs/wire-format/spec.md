@@ -37,11 +37,19 @@ The id SHALL be the first 12 bytes of the SHA-256 of the complete message. The r
 - **THEN** the id does not match, all fragments of that message are dropped, and a later resend can still succeed
 
 ### Requirement: WIRE-4 Size limits
-A message SHALL be split into at most 64 frames, and chat text SHALL be at most 4096 bytes of UTF-8. The helper MUST refuse to send anything larger, and MUST NOT truncate it. Supports INV-1, INV-5.
+A message SHALL be split into at most 64 frames, and chat text SHALL be 1 to 4096 bytes of UTF-8. The helper MUST refuse to send anything else, MUST NOT truncate it, and MUST NOT use up a key or a sequence number for it. Supports INV-1, INV-5.
 
 #### Scenario: Oversized chat
 - **WHEN** the user enters 5000 bytes of text
 - **THEN** the helper refuses it, reports the limit, and sends nothing
+
+#### Scenario: Too many lines
+- **WHEN** a text of 4096 bytes needs more than 64 lines because the prefix and the target leave little room
+- **THEN** the helper refuses it, sends nothing, and the next message causes no gap
+
+#### Scenario: Empty chat
+- **WHEN** the user enters an empty text
+- **THEN** the helper refuses it
 
 ### Requirement: WIRE-5 Reassembly
 The receiver SHALL accept the fragments of a message in any order, ignore exact duplicates, and keep the ones it has so that a resend fills the gaps. If a frame contradicts a partial message with the same id, by another payload for the same index or by another count, the receiver MUST drop that partial message and begin a new one with this frame. Supports INV-5.
@@ -115,8 +123,27 @@ An unconfirmed control message SHALL be resent completely 30 seconds after its l
 - **THEN** the commit is resent once at once, within the throttle, and the interval starts again at 30 seconds
 
 ### Requirement: WIRE-10 Encrypted content
-Inside MLS encryption, an application message SHALL carry a kind, either chat or acknowledgement. Chat also carries its sequence number and UTF-8 text. An authenticated message whose content does not match this format MUST NOT be shown and MUST be reported. Supports INV-1, INV-4.
+Inside MLS encryption, an application message SHALL begin with one byte for its kind: 1 for an acknowledgement, which has nothing else, or 2 for chat, which continues with its sequence number in 8 bytes, most significant first, and 1 to 4096 bytes of UTF-8 text. An authenticated message whose content does not match this format MUST NOT be shown and MUST be reported. Supports INV-1, INV-4.
 
 #### Scenario: Unknown kind
 - **WHEN** an authenticated message has an unknown kind
 - **THEN** it is not shown as chat, and it is reported
+
+#### Scenario: Invalid chat
+- **WHEN** an authenticated chat message has the number 0, no text, too much text, or text that is not UTF-8
+- **THEN** it is not shown, and the report gives its length and none of its content
+
+#### Scenario: Number used twice
+- **WHEN** an authenticated chat message has the number of the newest one already accepted
+- **THEN** it is not shown, and it is reported
+
+### Requirement: WIRE-11 Padding
+Before encryption every application message SHALL be padded, so that its encrypted part is a multiple of 64 bytes long. The length of a line then shows the length of a short text only roughly. Longer texts still show their length in steps of 64 bytes. Supports INV-1.
+
+#### Scenario: Short answers look alike
+- **WHEN** one user sends "yes" and later a text of 30 bytes
+- **THEN** both messages have the same length, which is also that of an acknowledgement
+
+#### Scenario: Ordinary text still fits
+- **WHEN** a text of 90 bytes is sent to a nick of 9 characters and the prefix length is unknown
+- **THEN** it needs one line

@@ -7,7 +7,7 @@ it is built this way, is in D9 to D11 of
 `openspec/changes/archive/2026-12-23-session-protocol/design.md`. Expiry and the repeated
 start command are in D9 and D11 of
 `openspec/changes/archive/2026-12-23-session-start/design.md`, and the chat queue in D9 of
-`openspec/changes/chat/design.md`.
+`openspec/changes/archive/2026-12-24-chat/design.md`.
 
 | File | Content |
 |---|---|

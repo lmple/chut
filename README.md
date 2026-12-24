@@ -38,8 +38,8 @@ again, and your peer cannot read them.
 | 3. Give it to your peer over another channel, for example by phone, and enter theirs | `/chut pin <fingerprint>` |
 | 4. Start, both of you, in any order | `/chut start` |
 
-When the chut buffer says "The session is active", write there. It is still active after WeeChat
-or the computer was restarted.
+Starting takes about a minute. When the chut buffer says "The session is active", write there. It
+is still active after WeeChat or the computer was restarted.
 
 - Your clocks may differ by up to 1 hour.
 - If your peer does not answer within 12 weeks, both of you must enter `/chut start` again.

@@ -1,5 +1,6 @@
 //! The JSON lines between the WeeChat script and the helper.
 
+use crate::chat::Text;
 use crate::error::{Code, Failure};
 use crate::frame::FrameText;
 use crate::identity::Fingerprint;
@@ -97,6 +98,20 @@ pub enum Event {
         epoch: Option<u64>,
         /// Whether chat is queued instead of sent.
         chat_paused: bool,
+    },
+    /// Chat of the peer.
+    Chat {
+        /// Its place among all chat of the peer in this session, from 1.
+        seq: u64,
+        /// The chat.
+        text: Text,
+        /// Whether newer chat was shown before it.
+        late: bool,
+    },
+    /// Chat of the peer is missing before the next `chat` event. It may still arrive.
+    Gap {
+        /// How many messages.
+        count: u64,
     },
     /// What happened to chat.
     ChatStatus {
@@ -323,6 +338,26 @@ mod tests {
         ] {
             assert_eq!(command(json), Some(expected), "{json}");
         }
+    }
+
+    #[test]
+    fn chat_events_have_the_form_that_the_script_expects() {
+        let json = |event: &Event| serde_json::to_string(event).unwrap();
+        let chat = Event::Chat {
+            seq: 7,
+            text: Text::new("a \"word\"\n".to_owned()).unwrap(),
+            late: true,
+        };
+        assert_eq!(
+            json(&chat),
+            r#"{"type":"chat","seq":7,"text":"a \"word\"\n","late":true}"#
+        );
+        assert_eq!(
+            json(&Event::Gap { count: 2 }),
+            r#"{"type":"gap","count":2}"#
+        );
+        // The debug form can end up in a panic message.
+        assert!(!format!("{chat:?}").contains("word"), "{chat:?}");
     }
 
     /// For every command: each field left out, given another type, or repeated, and

@@ -27,6 +27,8 @@ pub(super) struct Saved {
     pub control: Option<Control>,
     pub accepted: Option<[u8; 32]>,
     pub ack: Option<Vec<u8>>,
+    pub chat_sent: u64,
+    pub chat_received: u64,
 }
 
 /// SQLite has only signed numbers.
@@ -42,6 +44,12 @@ fn signed(date: Option<u64>) -> Result<Option<i64>, Error> {
     date.map(i64::try_from)
         .transpose()
         .map_err(|error| Error::ToSqlConversionFailure(error.into()))
+}
+
+/// Reads a number that was saved bit for bit as a signed one. The peer chooses the number
+/// of its chat, so every value has to fit.
+fn number(row: &Row<'_>, column: &str) -> Result<u64, Error> {
+    row.get(column).map(i64::cast_unsigned)
 }
 
 impl Saved {
@@ -61,6 +69,8 @@ impl Saved {
                     .map(|(message, date)| Control { message, date }),
                 accepted: row.get("accepted")?,
                 ack: row.get("ack")?,
+                chat_sent: number(row, "chat_sent")?,
+                chat_received: number(row, "chat_received")?,
             })
         })
     }
@@ -72,7 +82,8 @@ impl Saved {
                 "UPDATE session SET peer = :peer, starting = :starting, current = :current,
                     next = :next, newest_offer = :newest_offer,
                     answered_offer = :answered_offer, psk_used = :psk_used, control = :control,
-                    control_date = :control_date, accepted = :accepted, ack = :ack",
+                    control_date = :control_date, accepted = :accepted, ack = :ack,
+                    chat_sent = :chat_sent, chat_received = :chat_received",
                 named_params! {
                     ":peer": self.peer,
                     ":starting": self.starting,
@@ -85,9 +96,18 @@ impl Saved {
                     ":control_date": signed(control.map(|control| control.date))?,
                     ":accepted": self.accepted,
                     ":ack": self.ack,
+                    ":chat_sent": self.chat_sent.cast_signed(),
+                    ":chat_received": self.chat_received.cast_signed(),
                 },
             )
             .map(|_| ())
+    }
+
+    /// Installs a session, in which all chat is counted from 1 again. Returns the old one,
+    /// whose keys have to be deleted.
+    pub fn install(&mut self, session: SessionId) -> Option<SessionId> {
+        (self.chat_sent, self.chat_received) = (0, 0);
+        self.current.replace(session)
     }
 
     /// A: whether this is the newest offer that was answered.

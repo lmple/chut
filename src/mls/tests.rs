@@ -611,6 +611,16 @@ fn number(content: Result<Content, Refusal>) -> Result<u64, Refusal> {
     })
 }
 
+impl Mls<'_> {
+    /// Brings the session into a state in which OpenMLS encrypts nothing.
+    pub(crate) fn block(&self, session: SessionId) {
+        let mut group = self.load(session).unwrap().unwrap();
+        group
+            .propose_self_update(&self.provider, &self.signer, Default::default())
+            .unwrap();
+    }
+}
+
 #[test]
 fn chat_arrives_as_it_was_sent() {
     let (mut a, mut b, id) = session(None);

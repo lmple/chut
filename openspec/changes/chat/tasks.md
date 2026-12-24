@@ -18,9 +18,9 @@ removed once to see that a test fails.
 
 ## 3. Rules
 
-- [ ] 3.1 Send: number, encrypt and save one text (D3; SES-20, SES-21); verify that a refused text uses up neither a key nor a number
-- [ ] 3.2 Receive: gaps, late and repeated messages (D7; SES-19, SES-20); verify every scenario, also across a restart
-- [ ] 3.3 Chat and starting (SES-10, SES-11, SES-23); verify chat as B's first message, chat that arrives in the old session, and numbers that begin again in the new one
+- [x] 3.1 Send: number, encrypt and save one text (D3; SES-20, SES-21); verify that a refused text uses up neither a key nor a number
+- [x] 3.2 Receive: gaps, late and repeated messages (D7; SES-19, SES-20); verify every scenario, also across a restart
+- [x] 3.3 Chat and starting (SES-10, SES-11, SES-23); verify chat as B's first message, chat that arrives in the old session, and numbers that begin again in the new one
 
 ## 4. Queue and helper
 

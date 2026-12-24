@@ -70,6 +70,21 @@ impl Side {
         self.checked(effects)
     }
 
+    /// Sends chat, which must be possible now.
+    fn say(&mut self, said: &str) -> Vec<u8> {
+        match self.send(said, None) {
+            Sent::Message(message) => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn send(&mut self, said: &str, prefix_len: Option<u16>) -> Sent {
+        let room = Room::new(prefix_len, "nick").unwrap();
+        let sent = self.session.send(&mut self.store, &text(said), room);
+        self.session.check(&self.store).unwrap();
+        sent.unwrap()
+    }
+
     /// Nothing may happen, and nothing may change.
     fn ignores(&mut self, message: &[u8]) {
         let before = self.file();
@@ -150,6 +165,19 @@ fn pair() -> (Side, Side) {
         Side::new(&a, Some(b.fingerprint())),
         Side::new(&b, Some(a.fingerprint())),
     )
+}
+
+fn text(said: &str) -> Text {
+    Text::new(said.to_owned()).unwrap()
+}
+
+fn chat(seq: u64, said: &str, late: bool) -> Effect {
+    let text = text(said);
+    Effect::Tell(Event::Chat { seq, text, late })
+}
+
+fn gap(count: u64) -> Effect {
+    Effect::Tell(Event::Gap { count })
 }
 
 /// The only message in the effects that is sent until it is confirmed.
@@ -654,10 +682,10 @@ fn the_old_session_is_kept_until_the_new_one_is_confirmed() {
 }
 
 /// An authentic message with this content, in the session that B has installed.
-fn encrypted(side: &Side, content: &[u8]) -> Vec<u8> {
+fn encrypted(side: &mut Side, content: &[u8]) -> Vec<u8> {
     let session = side.saved().current.unwrap();
-    let encrypt = |mls: &Mls<'_>| mls.encrypt(session, content);
-    side.session.read(&side.store, encrypt).ok().unwrap()
+    let encrypt = |mls: &Mls<'_>, _: &mut Saved| Ok(mls.encrypt(session, content)?);
+    side.session.change(&mut side.store, encrypt).ok().unwrap()
 }
 
 #[test]
@@ -666,7 +694,7 @@ fn an_unknown_kind_confirms_the_session_but_is_refused() {
     a.start();
     let welcome = repeated(&a.receive(&repeated(&b.start())));
     b.receive(&welcome);
-    let effects = a.receive(&encrypted(&b, b"from the future"));
+    let effects = a.receive(&encrypted(&mut b, b"from the future"));
     assert_eq!(effects[0], Effect::Confirmed);
     let Effect::Refuse(failure) = &effects[1] else {
         panic!("{effects:?}");
@@ -674,11 +702,255 @@ fn an_unknown_kind_confirms_the_session_but_is_refused() {
     assert_eq!(failure.code, Code::RejectedMessage);
     assert_connected(&a, &b);
 
-    // In a session that is confirmed, it changes nothing. A sends nothing of its own.
+    // In a session that is confirmed, it only uses up its key. A never acknowledges.
     let (mut a, mut b) = connected();
-    let message = encrypted(&b, b"from the future");
-    assert_eq!(a.refuses(&message).0, Code::RejectedMessage);
-    assert_eq!(b.refuses(&encrypted(&a, &[1])).0, Code::RejectedMessage);
+    let message = encrypted(&mut b, b"from the future");
+    let theirs = encrypted(&mut a, &[1]);
+    for (side, message) in [(&mut a, message), (&mut b, theirs)] {
+        let before = side.saved();
+        let effects = side.receive(&message);
+        let [Effect::Refuse(failure)] = effects.as_slice() else {
+            panic!("{effects:?}");
+        };
+        assert_eq!(failure.code, Code::RejectedMessage);
+        assert_eq!(side.saved(), before);
+        let (_, again) = side.refuses(&message);
+        assert!(again.contains("arrived before"), "{again}");
+    }
+}
+
+#[test]
+fn chat_goes_both_ways_and_is_counted_from_1() {
+    let (mut a, mut b) = connected();
+    for number in 1..=3 {
+        let message = a.say("to b");
+        assert_eq!(b.receive(&message), [chat(number, "to b", false)]);
+        let message = b.say("to a");
+        assert_eq!(a.receive(&message), [chat(number, "to a", false)]);
+    }
+}
+
+#[test]
+fn missing_and_late_chat_is_reported() {
+    let (mut a, mut b) = connected();
+    let sent: Vec<_> = (1..=9).map(|number| a.say(&number.to_string())).collect();
+    // The first ones are lost.
+    assert_eq!(b.receive(&sent[2]), [gap(2), chat(3, "3", false)]);
+    assert_eq!(b.receive(&sent[3]), [chat(4, "4", false)]);
+    assert_eq!(b.receive(&sent[4]), [chat(5, "5", false)]);
+    assert_eq!(b.receive(&sent[6]), [gap(1), chat(7, "7", false)]);
+    assert_eq!(b.receive(&sent[5]), [chat(6, "6", true)]);
+    assert_eq!(b.receive(&sent[0]), [chat(1, "1", true)]);
+    // Nothing is forgotten in a restart, and nothing is shown twice.
+    b.reopen();
+    assert_eq!(b.receive(&sent[8]), [gap(1), chat(9, "9", false)]);
+    for shown in [0, 2, 3, 4, 5, 6, 8] {
+        let (code, reason) = b.refuses(&sent[shown]);
+        assert_eq!(code, Code::RejectedMessage);
+        assert!(reason.contains("arrived before"), "{reason}");
+    }
+    assert_eq!(b.receive(&sent[7]), [chat(8, "8", true)]);
+}
+
+#[test]
+fn chat_with_a_used_number_is_refused() {
+    let (mut a, mut b) = connected();
+    b.receive(&a.say("one"));
+    b.receive(&a.say("two"));
+    let before = b.saved();
+    for number in [2, 0] {
+        let content = [&[2], u64::to_be_bytes(number).as_slice(), b"secretword"].concat();
+        let effects = b.receive(&encrypted(&mut a, &content));
+        let [Effect::Refuse(failure)] = effects.as_slice() else {
+            panic!("{effects:?}");
+        };
+        assert_eq!(failure.code, Code::RejectedMessage);
+        assert!(!failure.message.contains("secretword"), "{failure}");
+        assert_eq!(b.saved(), before);
+    }
+    assert_eq!(b.receive(&a.say("three")), [chat(3, "three", false)]);
+}
+
+#[test]
+fn the_highest_number_is_no_problem() {
+    let (mut a, mut b) = connected();
+    let numbered = |a: &mut Side, number: u64| {
+        let content = [&[2], number.to_be_bytes().as_slice(), b"x"].concat();
+        encrypted(a, &content)
+    };
+    let last = numbered(&mut a, u64::MAX);
+    let expected = [gap(u64::MAX - 1), chat(u64::MAX, "x", false)];
+    assert_eq!(b.receive(&last), expected);
+    assert_eq!(b.receive(&a.say("one")), [chat(1, "one", true)]);
+    b.reopen();
+    let again = numbered(&mut a, u64::MAX);
+    assert!(matches!(b.receive(&again)[..], [Effect::Refuse(_)]));
+}
+
+#[test]
+fn a_text_that_is_not_sent_uses_up_nothing() {
+    let (mut a, mut b) = connected();
+    let long = "x".repeat(4096);
+    let before = a.file();
+    // 64 characters or 48 bytes in a line, so 64 lines are too few.
+    let narrow = Some(512 - 2 - 64 - 29 - "PRIVMSG nick :".len() as u16);
+    assert_eq!(a.send(&long, narrow), Sent::TooManyLines);
+    assert!(a.file() == before);
+    assert!(matches!(a.send(&long, None), Sent::Message(_)));
+    assert_eq!(b.receive(&a.say("next")), [gap(1), chat(2, "next", false)]);
+
+    let session = a.saved().current.unwrap();
+    let blocked = a.session.change(&mut a.store, |mls, _| {
+        mls.block(session);
+        Ok(())
+    });
+    assert!(blocked.is_ok());
+    let before = a.file();
+    let Sent::Failed(failure) = a.send("secretword", None) else {
+        panic!("it was encrypted");
+    };
+    assert_eq!(failure.code, Code::Refused);
+    assert!(!failure.message.contains("secretword"), "{failure}");
+    assert!(a.file() == before);
+}
+
+/// The number and the key are saved before the message is returned.
+#[test]
+fn a_restart_after_encrypting_leaves_a_gap_and_no_second_use() {
+    let (mut a, mut b) = connected();
+    let lost = a.say("lost");
+    a.reopen();
+    let next = a.say("next");
+    assert_eq!(b.receive(&next), [gap(1), chat(2, "next", false)]);
+    assert_eq!(b.receive(&lost), [chat(1, "lost", true)]);
+}
+
+/// OpenMLS hides that the database is the cause, but nothing may go on after it.
+#[test]
+fn a_failure_to_save_a_key_stops_the_helper() {
+    let (mut a, _) = connected();
+    let before = a.file();
+    let fail = |connection: &rusqlite::Connection| {
+        for action in ["INSERT", "UPDATE"] {
+            let trigger = format!(
+                "CREATE TEMP TRIGGER fail_{action} BEFORE {action} ON main.openmls_group_data
+                 BEGIN SELECT RAISE(ABORT, 'full'); END"
+            );
+            connection.execute_batch(&trigger).unwrap();
+        }
+    };
+    a.store.read(fail);
+    let room = Room::new(None, "nick").unwrap();
+    let result = a.session.send(&mut a.store, &text("hi"), room);
+    assert_eq!(result.unwrap_err().code, Code::SaveFailed);
+    assert!(a.file() == before);
+}
+
+#[test]
+fn chat_waits_without_a_session_and_while_starting() {
+    let (mut a, mut b) = pair();
+    let waits = |side: &mut Side| {
+        let before = side.file();
+        assert_eq!(side.send("early", None), Sent::Waits);
+        assert!(side.file() == before);
+    };
+    waits(&mut a);
+    a.start();
+    waits(&mut a);
+    let offer = repeated(&b.start());
+    waits(&mut b);
+    let welcome = repeated(&a.receive(&offer));
+    waits(&mut a);
+    let ack = once(&b.receive(&welcome));
+    let first = b.say("hi");
+    a.receive(&ack);
+    assert_eq!(a.receive(&first), [chat(1, "hi", false)]);
+
+    // Now with an old session, in which the other side still sends.
+    b.start();
+    waits(&mut b);
+    assert_eq!(b.receive(&a.say("old")), [chat(1, "old", false)]);
+    a.start();
+    waits(&mut a);
+    assert!(b.saved().current.is_some());
+}
+
+#[test]
+fn chat_can_confirm_the_session_and_the_numbers_begin_again() {
+    let (mut a, mut b) = connected();
+    for number in 1..=2 {
+        b.receive(&a.say("old"));
+        assert_eq!(a.receive(&b.say("old")), [chat(number, "old", false)]);
+    }
+    let late = b.say("late");
+    a.start();
+    let welcome = repeated(&a.receive(&repeated(&b.start())));
+    // Chat of the old session is still shown while A waits.
+    assert_eq!(a.receive(&late), [chat(3, "late", false)]);
+
+    let ack = once(&b.receive(&welcome));
+    let (lost, first) = (b.say("lost"), b.say("first"));
+    let expected = [
+        Effect::Confirmed,
+        session_event(SessionState::Active, Some(1), false),
+        gap(1),
+        chat(2, "first", false),
+    ];
+    assert_eq!(a.receive(&first), expected);
+    assert_connected(&a, &b);
+    a.reopen();
+    // The acknowledgement comes late, or again, and is no chat.
+    assert_eq!(a.receive(&ack), []);
+    a.ignores(&ack);
+    assert_eq!(a.receive(&lost), [chat(1, "lost", true)]);
+    a.ignores(&ack);
+    a.refuses(&first);
+    assert_eq!(b.receive(&a.say("new")), [chat(1, "new", false)]);
+    // B still recognises the Welcome, although chat has arrived since.
+    b.now.instant += ACK_PERIOD;
+    assert_eq!(b.receive(&welcome), [Effect::Once(ack)]);
+}
+
+#[test]
+fn after_too_many_lost_messages_a_new_session_helps() {
+    let (mut a, mut b) = connected();
+    let skip = |side: &mut Side, count: u64| {
+        let session = side.saved().current.unwrap();
+        let skipped = side.session.change(&mut side.store, |mls, saved| {
+            for _ in 0..count {
+                saved.chat_sent += 1;
+                mls.encrypt_chat(session, saved.chat_sent, &text("lost"))?;
+            }
+            Ok(())
+        });
+        assert!(skipped.is_ok());
+    };
+    skip(&mut a, 1000);
+    let message = a.say("here");
+    assert_eq!(b.receive(&message), [gap(1000), chat(1001, "here", false)]);
+    skip(&mut a, 1001);
+    for _ in 0..2 {
+        let (code, reason) = b.refuses(&a.say("too far"));
+        assert_eq!(code, Code::RejectedMessage);
+        assert!(reason.contains("both run start"), "{reason}");
+    }
+    connect(&mut a, &mut b);
+    assert_eq!(b.receive(&a.say("again")), [chat(1, "again", false)]);
+}
+
+#[test]
+fn chat_for_a_lost_session_is_reported_and_changes_nothing() {
+    let (mut a, mut b) = connected();
+    b.lose_state();
+    let message = a.say("hello?");
+    let before = a.file();
+    assert_eq!(b.refuses(&message).0, Code::UnknownSession);
+    assert!(a.file() == before);
+    // A only answers an offer that is newer than the lost one.
+    b.now.date += 1;
+    connect(&mut a, &mut b);
+    assert_eq!(b.refuses(&message).0, Code::UnknownSession);
+    assert_eq!(b.receive(&a.say("hello")), [chat(1, "hello", false)]);
 }
 
 #[test]
@@ -724,8 +996,8 @@ fn an_offer_from_another_key_shows_its_fingerprint_on_both_sides() {
 fn a_lost_session_is_reported_and_replaced_only_by_both_users() {
     for a_loses in [true, false] {
         let (mut a, mut b) = connected();
-        let from_a = encrypted(&a, &[1]);
-        let from_b = encrypted(&b, &[1]);
+        let from_a = encrypted(&mut a, &[1]);
+        let from_b = encrypted(&mut b, &[1]);
         let (side, message) = if a_loses {
             (&mut a, from_b)
         } else {
@@ -947,6 +1219,39 @@ fn a_state_that_does_not_belong_together_is_damage() {
     damaged(&b);
 }
 
+#[test]
+fn every_number_of_chat_can_be_saved_but_only_with_a_session() {
+    let numbers = [(1, 0), (0, 1), (i64::MAX as u64 + 1, u64::MAX)];
+    let (mut a, mut b) = connected();
+    for (sent, received) in numbers {
+        for side in [&mut a, &mut b] {
+            let result = side.session.change(&mut side.store, |_, saved| {
+                (saved.chat_sent, saved.chat_received) = (sent, received);
+                Ok(())
+            });
+            assert!(result.is_ok());
+            side.reopen();
+            let saved = side.saved();
+            assert_eq!((saved.chat_sent, saved.chat_received), (sent, received));
+        }
+    }
+
+    let (mut a, mut b) = pair();
+    a.start();
+    b.start();
+    for (sent, received) in numbers {
+        for side in [&mut a, &mut b] {
+            let before = side.file();
+            let result = side.session.change(&mut side.store, |_, saved| {
+                (saved.chat_sent, saved.chat_received) = (sent, received);
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert_eq!(side.file(), before);
+        }
+    }
+}
+
 /// One thing that can happen in the random test below.
 #[derive(Debug, Clone)]
 enum Step {
@@ -955,6 +1260,7 @@ enum Step {
     Deliver(bool, prop::sample::Index),
     /// The same, with one bit changed.
     Damage(bool, prop::sample::Index, prop::sample::Index),
+    Chat(bool),
     Crash(bool),
     Lose(bool),
     Clock(bool, i64),
@@ -976,6 +1282,7 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
         4 => side().prop_map(Step::Start),
         12 => (side(), index()).prop_map(|(side, message)| Step::Deliver(side, message)),
         1 => (side(), index(), index()).prop_map(|(side, message, at)| Step::Damage(side, message, at)),
+        6 => side().prop_map(Step::Chat),
         1 => side().prop_map(Step::Crash),
         1 => side().prop_map(Step::Lose),
         1 => (side(), clock).prop_map(|(side, by)| Step::Clock(side, by)),
@@ -984,17 +1291,29 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
     prop::collection::vec(step, 1..40)
 }
 
+/// The chat in the effects.
+fn shown(effects: &[Effect]) -> Vec<String> {
+    let texts = effects.iter().filter_map(|effect| match effect {
+        Effect::Tell(Event::Chat { text, .. }) => Some(text.as_str().to_owned()),
+        _ => None,
+    });
+    texts.collect()
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
     /// Whatever happens, neither side installs more sessions than its user has started,
     /// the state stays consistent (which every step checks), and both sides find a common
-    /// session once clocks and keys are right and both users start again.
+    /// session once clocks and keys are right and both users start again. Chat is shown at
+    /// most once, only to the other side, and never sent while a start is open.
     #[test]
     fn any_order_of_events_keeps_the_rules(steps in steps()) {
         let (mut a, mut b) = pair();
         let mut sent: Vec<Vec<u8>> = Vec::new();
         let (mut starts, mut installs) = ([0, 0], [0, 0]);
+        // What each side has said, and what it has been shown.
+        let (mut said, mut seen) = ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
         let messages = |effects: &[Effect]| -> Vec<Vec<u8>> {
             let messages = effects.iter().filter_map(|effect| match effect {
                 Effect::Repeat(message) | Effect::Once(message) => Some(message.clone()),
@@ -1006,6 +1325,7 @@ proptest! {
             let (Step::Start(is_a)
             | Step::Deliver(is_a, _)
             | Step::Damage(is_a, ..)
+            | Step::Chat(is_a)
             | Step::Crash(is_a)
             | Step::Lose(is_a)
             | Step::Clock(is_a, _)
@@ -1031,6 +1351,19 @@ proptest! {
                     side.receive(&message)
                 }
                 Step::Deliver(..) | Step::Damage(..) => Vec::new(),
+                Step::Chat(_) => {
+                    let text = said.iter().map(Vec::len).sum::<usize>().to_string();
+                    let may_send = before.current.is_some() && !before.starting;
+                    match side.send(&text, None) {
+                        Sent::Message(message) => {
+                            prop_assert!(may_send);
+                            said[usize::from(is_a)].push(text);
+                            sent.push(message);
+                        }
+                        other => prop_assert!(!may_send && other == Sent::Waits),
+                    }
+                    Vec::new()
+                }
                 Step::Crash(_) => side.reopen(),
                 Step::Lose(_) => {
                     side.lose_state();
@@ -1052,27 +1385,87 @@ proptest! {
                 prop_assert!(!after.starting);
             }
             prop_assert!(installs[0] <= starts[0] && installs[1] <= starts[1]);
+            for text in shown(&effects) {
+                prop_assert!(said[usize::from(!is_a)].contains(&text));
+                prop_assert!(!seen[usize::from(is_a)].contains(&text));
+                seen[usize::from(is_a)].push(text);
+            }
             sent.extend(messages(&effects));
         }
 
-        let latest = a.now.date.max(b.now.date) + 2 * HOUR;
+        // Returns what A was told about the messages that it refused.
+        let both_start = |a: &mut Side, b: &mut Side| -> Vec<String> {
+            let mut reasons = Vec::new();
+            let mut waiting = [messages(&a.start()), messages(&b.start())];
+            for _ in 0..6 {
+                for is_a in [true, false] {
+                    let (from, to) = if is_a { (0, &mut *b) } else { (1, &mut *a) };
+                    for message in std::mem::take(&mut waiting[from]) {
+                        let effects = to.receive(&message);
+                        waiting[1 - from].extend(messages(&effects));
+                        reasons.extend(effects.into_iter().filter_map(|effect| match effect {
+                            Effect::Refuse(failure) if !is_a => Some(failure.message),
+                            _ => None,
+                        }));
+                    }
+                }
+            }
+            reasons
+        };
+        let is_connected = |a: &Side, b: &Side| {
+            [a, b].iter().all(|side| side.state() == SessionState::Active)
+                && a.saved().current == b.saved().current
+        };
+        let mut now = a.now.date.max(b.now.date) + 2 * HOUR;
         for side in [&mut a, &mut b] {
-            side.now.date = latest;
+            side.now.date = now;
             side.now.instant += ACK_PERIOD;
             side.set_psk(Some(PSK_1));
         }
-        // B does not know that A has answered an offer with a later date, so it would send
-        // this one forever. Until the rules cover it, A's user has to delete session.db.
-        let mut waiting = [messages(&a.start()), messages(&b.start())];
-        for _ in 0..6 {
-            for is_a in [true, false] {
-                let (from, to) = if is_a { (0, &mut b) } else { (1, &mut a) };
-                for message in std::mem::take(&mut waiting[from]) {
-                    let answers = messages(&to.receive(&message));
-                    waiting[1 - from].extend(answers);
-                }
+        let reasons = both_start(&mut a, &mut b);
+        if !is_connected(&a, &b) {
+            // B does not know that A has already answered an offer with this date or a later
+            // one. The user is told, and starts again after 10 minutes, once the clock has
+            // passed that date.
+            let is_older = |reason: &String| reason.contains("older than one that you have already");
+            prop_assert!(reasons.iter().any(is_older), "{:?}", reasons);
+            now = now.max(a.saved().newest_offer.unwrap()) + OFFER_PERIOD + 1;
+            for side in [&mut a, &mut b] {
+                side.now.date = now;
+                side.now.instant += ACK_PERIOD;
             }
+            both_start(&mut a, &mut b);
         }
         assert_connected(&a, &b);
+        prop_assert_eq!(b.receive(&a.say("to b")), [chat(1, "to b", false)]);
+        prop_assert_eq!(a.receive(&b.say("to a")), [chat(1, "to a", false)]);
+    }
+
+    /// Chat arrives in any order, repeated or not at all, and the receiver restarts now and
+    /// then. A plain list of what has arrived tells what must be reported.
+    #[test]
+    fn gaps_and_late_chat_match_what_has_arrived(
+        order in prop::collection::vec((0..20_usize, prop::bool::weighted(0.1)), 1..40),
+    ) {
+        let (mut a, mut b) = connected();
+        let sent: Vec<_> = (1..=20).map(|number| a.say(&number.to_string())).collect();
+        let mut arrived: Vec<u64> = Vec::new();
+        for (at, restarts) in order {
+            if restarts {
+                b.reopen();
+            }
+            let number = at as u64 + 1;
+            if arrived.contains(&number) {
+                b.refuses(&sent[at]);
+                continue;
+            }
+            let newest = arrived.iter().copied().max().unwrap_or(0);
+            let is_late = number < newest;
+            let missing = (newest + 1..number).count() as u64;
+            let shown = chat(number, &number.to_string(), is_late);
+            let expected: Vec<_> = (missing > 0).then(|| gap(missing)).into_iter().chain([shown]).collect();
+            prop_assert_eq!(b.receive(&sent[at]), expected);
+            arrived.push(number);
+        }
     }
 }

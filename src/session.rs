@@ -3,7 +3,9 @@
 //! Every change is one transaction. The caller gets what to send and to tell only after
 //! it is saved, and a message that is refused changes nothing.
 
+use crate::chat::Text;
 use crate::error::{Code, Failure};
+use crate::frame::{self, Room};
 use crate::identity::{Fingerprint, Identity};
 use crate::mls::{
     self, CLOCK_DIFFERENCE, Content, Encrypted, Message, Mls, Refusal, UncheckedWelcome,
@@ -58,6 +60,37 @@ enum Stop {
     Refused(Failure),
     /// The helper must end.
     Fatal(Failure),
+}
+
+/// What became of a text that was to be sent.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// Send this once. Its number and key are saved as used.
+    Message(Vec<u8>),
+    /// There is no session, or a start command holds chat back. It can be tried again.
+    Waits,
+    /// It needs more lines than a message can have.
+    TooManyLines,
+    /// It cannot be encrypted, for this reason.
+    Failed(Failure),
+}
+
+/// Why a text was not sent, after which nothing is changed.
+enum Unsent {
+    TooManyLines,
+    Stopped(Stop),
+}
+
+impl From<mls::Error> for Unsent {
+    fn from(error: mls::Error) -> Self {
+        Self::Stopped(error.into())
+    }
+}
+
+impl From<rusqlite::Error> for Unsent {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Stopped(error.into())
+    }
 }
 
 impl From<mls::Error> for Stop {
@@ -219,6 +252,14 @@ impl Session {
         store: &mut Store,
         act: impl FnOnce(&Mls<'_>, &mut Saved) -> Result<T, Stop>,
     ) -> Result<T, Stop> {
+        self.try_change(store, act)
+    }
+
+    fn try_change<T, E: From<rusqlite::Error> + From<mls::Error>>(
+        &self,
+        store: &mut Store,
+        act: impl FnOnce(&Mls<'_>, &mut Saved) -> Result<T, E>,
+    ) -> Result<T, E> {
         store.save(|connection| {
             let mut saved = Saved::load(connection)?;
             let value = act(&Mls::new(connection, &self.identity)?, &mut saved)?;
@@ -400,6 +441,33 @@ impl Session {
         Ok(vec![Effect::Repeat(welcome)])
     }
 
+    /// Encrypts one text for the peer. A text that is not sent uses up neither a key nor a
+    /// number, so the peer sees no gap (WIRE-4).
+    pub fn send(&self, store: &mut Store, text: &Text, room: Room) -> Result<Sent, Failure> {
+        let saved = self.saved(store)?;
+        // Chat in the old session would come after the offer or Welcome (SES-11).
+        let Some(session) = saved.current.filter(|_| !saved.starting) else {
+            return Ok(Sent::Waits);
+        };
+        let result = self.try_change(store, |mls, saved| {
+            let number = saved.chat_sent.checked_add(1);
+            let number =
+                number.ok_or_else(|| Unsent::Stopped(Stop::Fatal(not_saved("too much chat"))))?;
+            let message = mls.encrypt_chat(session, number, text)?;
+            if frame::split(&message, room).is_none() {
+                return Err(Unsent::TooManyLines);
+            }
+            saved.chat_sent = number;
+            Ok(message)
+        });
+        match result {
+            Ok(message) => Ok(Sent::Message(message)),
+            Err(Unsent::TooManyLines) => Ok(Sent::TooManyLines),
+            Err(Unsent::Stopped(Stop::Refused(failure))) => Ok(Sent::Failed(failure)),
+            Err(Unsent::Stopped(Stop::Fatal(failure))) => Err(failure),
+        }
+    }
+
     /// Handles a complete message from the network.
     pub fn receive(
         &mut self,
@@ -416,7 +484,13 @@ impl Session {
         }
         let after = self.status(store)?;
         if after != before {
-            effects.push(Effect::Tell(after));
+            // Chat can confirm the new session, and then the user has to see that first.
+            let is_chat = |effect: &Effect| {
+                matches!(effect, Effect::Tell(Event::Gap { .. } | Event::Chat { .. }))
+            };
+            let end = effects.len();
+            let at = effects.iter().position(is_chat).unwrap_or(end);
+            effects.insert(at, Effect::Tell(after));
         }
         Ok(effects)
     }
@@ -515,7 +589,7 @@ impl Session {
         let ack = self.change(store, |mls, saved| {
             let session = mls.join(welcome, peer.fingerprint, psk.as_ref(), now.date)?;
             let ack = mls.acknowledge(session)?;
-            if let Some(old) = saved.current.replace(session) {
+            if let Some(old) = saved.install(session) {
                 mls.delete_session(old)?;
             }
             saved.starting = false;
@@ -536,7 +610,6 @@ impl Session {
         message: Encrypted,
         hash: [u8; 32],
     ) -> Result<Vec<Effect>, Stop> {
-        const UNKNOWN: Refusal = Refusal::Invalid("this version of chut does not know its kind");
         let session = message.session().ok_or(Refusal::UnknownSession)?;
         self.change(store, |mls, saved| {
             let confirms = saved.next == Some(session);
@@ -544,9 +617,11 @@ impl Session {
                 return Err(Refusal::UnknownSession.into());
             }
             let content = mls.decrypt(message)?;
+            // Only the peer can have sent it, so from here on its key counts as used, even
+            // if the content is wrong.
+            let mut effects = Vec::new();
             if confirms {
-                // Only B can have sent it, whatever it says.
-                if let Some(old) = saved.current.replace(session) {
+                if let Some(old) = saved.install(session) {
                     mls.delete_session(old)?;
                 }
                 saved.next = None;
@@ -554,16 +629,18 @@ impl Session {
                 saved.control = None;
                 saved.psk_used = None;
                 saved.answered_offer = None;
-            } else if peer.role != Role::A || content != Content::Acknowledgement {
-                return Err(UNKNOWN.into());
-            }
-            saved.accepted = Some(hash);
-            let mut effects = Vec::new();
-            if confirms {
+                saved.accepted = Some(hash);
                 effects.push(Effect::Confirmed);
             }
-            if content != Content::Acknowledgement {
-                effects.push(Effect::Refuse(Failure::new(UNKNOWN.code(), UNKNOWN)));
+            match content {
+                Content::Acknowledgement if peer.role == Role::A => saved.accepted = Some(hash),
+                Content::Acknowledgement => effects.push(refuse(Refusal::Invalid(
+                    "an acknowledgement comes from the side that does not send any",
+                ))),
+                Content::Chat { number, text } => {
+                    effects.extend(receive_chat(saved, number, text));
+                }
+                Content::Invalid(refusal) => effects.push(refuse(refusal)),
             }
             Ok(effects)
         })
@@ -604,6 +681,29 @@ impl Session {
         }
         Ok(effects)
     }
+}
+
+fn refuse(refusal: Refusal) -> Effect {
+    Effect::Refuse(Failure::new(refusal.code(), refusal))
+}
+
+/// Compares the number of the peer's chat with the highest one so far. Each message is
+/// decrypted only once, so a lower number is a late message and never a repeated one.
+fn receive_chat(saved: &mut Saved, number: u64, text: Text) -> Vec<Effect> {
+    let newest = saved.chat_received;
+    if number == newest {
+        let reason = "chat has the number of the newest message";
+        return vec![refuse(Refusal::Invalid(reason))];
+    }
+    saved.chat_received = newest.max(number);
+    let missing = number.saturating_sub(newest).saturating_sub(1);
+    let gap = (missing > 0).then_some(Event::Gap { count: missing });
+    let chat = Event::Chat {
+        seq: number,
+        text,
+        late: number < newest,
+    };
+    gap.into_iter().chain([chat]).map(Effect::Tell).collect()
 }
 
 /// Deletes the waiting offer or Welcome and its keys.

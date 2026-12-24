@@ -1,0 +1,355 @@
+#+title: chut: architecture
+#+options: ^:nil
+
+chut is an end-to-end encrypted chat between two people over IRC, inside
+WeeChat. It is personal and unaudited. How to install and use it is in the
+[[file:../README.md][README]]; the exact rules are in [[file:../openspec/specs][the specs]].
+
+- This page: the parts, and why they are cut this way.
+- [[file:flows.org][Flows]]: what happens, step by step, when you start a session, send a message, or
+  the keys are replaced.
+- [[file:verification.org][Verification]]: how the protocol was checked with a formal model, and what that
+  does and doesn't show.
+
+* The whole picture
+
+Each side runs the same two programs. The /script/ lives inside WeeChat and knows
+IRC and the screen, but no keys. The /helper/ is a separate program that knows the
+keys, but has no network: everything it wants to send goes through the script. IRC
+servers only ever see lines that start with ~chut1:~.
+
+#+begin_src plantuml :file overview.svg :exports none
+skinparam backgroundColor transparent
+skinparam defaultFontColor #768390
+skinparam ArrowColor #8b949e
+skinparam RectangleBorderColor #8b949e
+skinparam RectangleBackgroundColor transparent
+skinparam DatabaseBorderColor #8b949e
+skinparam DatabaseBackgroundColor transparent
+skinparam CloudBorderColor #d0604c
+skinparam CloudBackgroundColor transparent
+skinparam NoteBackgroundColor transparent
+skinparam NoteBorderColor #8b949e
+rectangle "Your computer" as you {
+  rectangle "WeeChat + chut.py\nscreen, keyboard, IRC\nno keys" as s1
+  rectangle "chut helper\nkeys, encryption, rules\nno network" as h1
+  database "state directory\nidentity, pin, session\nno chat" as d1
+}
+cloud "IRC servers\nnot trusted: may read, drop, delay,\nrepeat, change or invent lines" as irc
+rectangle "Your peer's computer" as peer {
+  rectangle "WeeChat + chut.py\nscreen, keyboard, IRC\nno keys" as s2
+  rectangle "chut helper\nkeys, encryption, rules\nno network" as h2
+  database "state directory\nidentity, pin, session\nno chat" as d2
+}
+d1 <--> h1 : saved before\nanything is sent
+d2 <--> h2 : saved before\nanything is sent
+h1 <--> s1 : JSON lines\nover pipes
+h2 <--> s2 : JSON lines\nover pipes
+s1 <--> irc : chut1:...
+s2 <--> irc : chut1:...
+#+end_src
+
+[[file:overview.svg]]
+
+A message takes this way: you press Enter in the chut buffer, the script passes the
+text to the helper, the helper encrypts it, saves the new state of the keys, splits the
+result into IRC lines and hands them back, and the script sends them. On the other
+side the same parts work in reverse.
+
+Six rules hold everywhere, and most decisions below follow from them:
+
+| Rule | In words | Where it is enforced |
+|---+---+---|
+| INV-1 | Never send plain text to IRC. On an error, send nothing and say so | the guard in the script; the helper can only send a ~FrameText~ |
+| INV-2 | No silent new session, key change or downgrade | session rules, pin |
+| INV-3 | Save before sending what depends on it | one transaction per change |
+| INV-4 | Change the receiving state only after authentication | session rules, MLS wrapper |
+| INV-5 | Refuse replays, and limit every buffer | MLS wrapper, lines and queues |
+| INV-6 | Never log keys, state or chat; files are 0600 | state directory, error reports |
+
+* The parts
+
+The same system as the code has it. A thick border marks where execution starts, a dashed
+one what comes from elsewhere. Every arrow stands for a line of code, listed in
+[[file:architecture.json][architecture.json]].
+
+[[file:architecture.svg]]
+
+* WeeChat script
+:PROPERTIES:
+:CUSTOM_ID: script
+:END:
+[[file:architecture-script.svg]]
+
+Shows and takes the chat, and carries lines between the helper and IRC. WeeChat calls the
+functions registered in [[file:../chut.py::1511][_main]]; everything that changes is in one
+object, [[file:../chut.py::664][Script]].
+
+- *It never waits.* WeeChat has one thread, so a slow helper would freeze the screen. The
+  pipes don't block: what the helper doesn't take is kept and written later
+  ([[file:../chut.py::529][flush]]).
+- *The guard has two layers.* The first stops a command or a typed line that would write to
+  your peer, so that it isn't shown as sent and stays out of the history
+  ([[file:../chut.py::1374][on_writing_command]], [[file:../chut.py::1353][on_enter]]). The second sees
+  every line just before the server gets it, whoever made it
+  ([[file:../chut.py::1382][on_outgoing]]). The second one is what INV-1 relies on.
+- *It checks the helper too.* A line that doesn't look like a frame is not sent, even if the
+  helper asks for it ([[file:../chut.py::1090][_send_line]]).
+- *Errors are caught at every entry*, because WeeChat would write an exception to a log, and
+  that text can contain chat ([[file:../chut.py::1309][callback]]).
+- *Pitfall:* only frames from the peer are taken away from WeeChat. Everything else is left
+  alone, so a plain message from your peer still appears in the normal query.
+
+Decisions: [[file:../openspec/changes/archive/2026-12-24-weechat-script/design.md][design of the script]].
+
+* Helper program
+:PROPERTIES:
+:CUSTOM_ID: helper
+:END:
+[[file:architecture-helper.svg]]
+
+Reads one command at a time, or wakes at a deadline, and answers with events. It starts in
+[[file:../src/main.rs::19][main]]; the loop is [[file:../src/helper.rs::413][talk]].
+
+- *It is a separate program* so that the keys never enter WeeChat, where every script can
+  read everything, and so that the protocol can be tested without WeeChat.
+- *Saved first, then said.* The session rules return a list of effects only after the
+  transaction is on disk, and [[file:../src/helper.rs::193][apply]] carries them out. This one
+  order gives INV-3.
+- *One thread reads, one decides* ([[file:../src/helper.rs::359][Reader]]), so no two changes
+  can overlap.
+- *If something can't be saved, it stops.* It reports a fatal error and never goes on with a
+  state that is only in memory. Only you start it again.
+- *Pitfall:* there is no clock tick. The loop computes the next moment at which something is
+  due ([[file:../src/helper.rs::291][deadline]]); a new timed rule has to take part there.
+
+Decisions: [[file:../openspec/changes/archive/2026-12-23-helper-foundation/design.md][design of the helper]].
+
+* Session rules
+:PROPERTIES:
+:CUSTOM_ID: session
+:END:
+[[file:architecture-session.svg]]
+
+The heart of chut: decides what each command and each message may change. This is the part
+that the [[file:verification.org][formal model]] describes. Commands enter at
+[[file:../src/session.rs::383][start]], [[file:../src/session.rs::492][rekey]] and
+[[file:../src/session.rs::550][send]], messages at [[file:../src/session.rs::577][receive]].
+
+The two sides have different roles. The side with the lower fingerprint is A, the other
+is B. B makes the offer, A answers it; B asks for new keys, only A commits them. So two
+commits can never compete, which would split the session.
+
+#+begin_src plantuml :file session-states.svg :exports none
+skinparam backgroundColor transparent
+skinparam defaultFontColor #768390
+skinparam ArrowColor #8b949e
+skinparam StateBackgroundColor transparent
+skinparam StateBorderColor #8b949e
+skinparam StateFontColor #768390
+skinparam StateStartColor #8b949e
+skinparam StateEndColor #8b949e
+hide empty description
+state "Side A" as SA {
+  state "none" as AN
+  state "waiting_for_offer" as AW
+  state "welcoming" as AC
+  state "active" as AA
+  state "updating" as AU
+  AN --> AW : user runs start
+  AA --> AW : user runs start
+  AW --> AC : offer of B\nsends Welcome
+  AC --> AC : newer offer\nsends new Welcome
+  AC --> AA : first message of B\nin the new session
+  AA --> AU : user runs rekey, or B asks\nsends commit
+  AU --> AA : first message of B\nwith the new keys
+}
+#+end_src
+
+[[file:session-states.svg]]
+
+#+begin_src plantuml :file session-states-b.svg :exports none
+skinparam backgroundColor transparent
+skinparam defaultFontColor #768390
+skinparam ArrowColor #8b949e
+skinparam StateBackgroundColor transparent
+skinparam StateBorderColor #8b949e
+skinparam StateFontColor #768390
+skinparam StateStartColor #8b949e
+skinparam StateEndColor #8b949e
+hide empty description
+state "Side B" as SB {
+  state "none" as BN
+  state "offered" as BO
+  state "active" as BA
+  state "updating" as BU
+  BN --> BO : user runs start\nsends offer
+  BA --> BO : user runs start\nsends offer
+  BO --> BA : Welcome of A\nsends acknowledgement
+  BA --> BU : daily, or user runs rekey\nsends proposal
+  BU --> BA : commit that contains it\nsends acknowledgement
+  BU --> BU : commit without it\nsends new proposal
+  BA --> BA : commit of A alone\nsends acknowledgement
+}
+#+end_src
+
+[[file:session-states-b.svg]]
+
+The names are those that the helper reports. Left out: start also works while an update is
+open, and sets the update aside; an offer or Welcome expires after 12 weeks, and what was
+there before goes on; a new pin always leads to ~none~.
+
+- *Consent on both sides.* A message alone never creates a session. An offer that arrives
+  before you ran start is only announced ([[file:../src/session.rs::750][hear]]).
+- *Every step waits for proof.* An offer, Welcome, proposal or commit is sent again, byte for
+  byte, until an authenticated answer shows that it arrived. Chat waits meanwhile.
+- *A keeps the old session* until B has spoken in the new one, so a lost Welcome costs
+  nothing ([[file:../src/session.rs::812][decrypt]]).
+- *All changes go through one function*, which loads the saved row, changes it, and saves it
+  together with the keys, or changes nothing ([[file:../src/session.rs::286][try_change]]).
+- *Pitfall:* an update that has begun can't be cancelled. A has already moved to the new keys
+  when its commit goes out, so dropping it would leave B behind for good.
+
+Decisions: [[file:../openspec/changes/archive/2026-12-23-session-protocol/design.md][protocol]],
+[[file:../openspec/changes/archive/2026-12-23-session-start/design.md][starting]], [[file:../openspec/changes/archive/2026-12-24-key-updates/design.md][key updates]]. Rules:
+[[file:../openspec/specs/session-lifecycle/spec.md][session-lifecycle]].
+
+* MLS wrapper
+:PROPERTIES:
+:CUSTOM_ID: mls
+:END:
+[[file:architecture-mls.svg]]
+
+The only module that calls OpenMLS ([[file:../src/mls.rs::476][Mls]]). chut writes no
+cryptography of its own: MLS (RFC 9420) gives the key agreement, the encryption and the
+signatures, and a session is an MLS group of exactly two.
+
+| In chut | In MLS |
+|---+---|
+| offer | KeyPackage |
+| Welcome | Welcome |
+| B asks for new keys | Update proposal |
+| A replaces the keys | Commit |
+| chat, acknowledgement | application message |
+| session, epoch | group, epoch |
+
+- *One suite, never negotiated* ([[file:../src/mls.rs::35][SUITE]]). The key exchange combines
+  ML-KEM-768 with X25519, so recorded traffic should stay secret as long as either holds. The
+  signatures are Ed25519 only: someone with a quantum computer could impersonate, but not
+  read what was recorded.
+- *It checks what OpenMLS leaves open*: that the signer is the pinned key
+  ([[file:../src/mls.rs::353][check_member]]), that there are two members, that a
+  pre-shared key was used if you have one, and that an update changes nothing but keys
+  ([[file:../src/mls.rs::380][check_update]]).
+- *Limits:* messages up to 64 behind the newest are still read, and at most 1000 may be
+  missing ([[file:../src/mls.rs::424][window]]). Keys of one past epoch are kept, for chat that
+  arrives late.
+- *Pitfall:* after an error OpenMLS may have changed its tables already. The caller has to roll
+  back, which ~try_change~ does.
+
+* Lines and queues
+:PROPERTIES:
+:CUSTOM_ID: network
+:END:
+[[file:architecture-network.svg]]
+
+An IRC line has at most 512 bytes. An offer needs about 11 of them, a long chat message up to 64. This part cuts
+messages into lines, puts them together again, and decides which line goes next. It has no
+input, output or clock: it is told the time, so tests can make up hours.
+
+#+begin_src plantuml :file layers.svg :exports none
+skinparam backgroundColor transparent
+skinparam defaultFontColor #768390
+skinparam ArrowColor #8b949e
+skinparam RectangleBorderColor #8b949e
+skinparam RectangleBackgroundColor transparent
+skinparam DatabaseBorderColor #8b949e
+skinparam DatabaseBackgroundColor transparent
+skinparam CloudBorderColor #d0604c
+skinparam CloudBackgroundColor transparent
+skinparam NoteBackgroundColor transparent
+skinparam NoteBorderColor #8b949e
+rectangle "chat text\n1 to 4096 bytes" as t
+rectangle "kind (1 byte) + number (8 bytes) + text" as c
+rectangle "MLS private message\nencrypted, signed, padded to a multiple of 64 bytes" as m
+rectangle "up to 64 frames\nchut1:<id>:<index>:<count>:<base64url>" as f
+rectangle "one PRIVMSG for each frame\nat most 512 bytes" as p
+t --> c : numbered, so that gaps are noticed
+c --> m : MLS wrapper
+m --> f : id = hash of the whole message
+f --> p : script
+#+end_src
+
+[[file:layers.svg]]
+
+- *The hash in a frame only finds damage.* Anyone can compute it. Whether a message is genuine
+  is decided by MLS alone.
+- *Chat is encrypted at the last moment*, when its first line can go out
+  ([[file:../src/network.rs::100][next_chat]]). Until then it waits as text in memory, at
+  most 50 messages. So chat that waits during an update gets the new keys.
+- *Sending speed:* 4 lines at once, then one every 2 seconds, or servers would disconnect you
+  ([[file:../src/outbox.rs::17][Pace]]).
+- *Sending again:* after 30 seconds, then twice as long each time, up to 10 minutes
+  ([[file:../src/outbox.rs::9][outbox.rs]]). This is only for control messages: chat that is
+  lost stays lost, and is reported as a gap.
+- *Everything from outside is limited*: 4 incomplete messages
+  ([[file:../src/reassembly.rs::8][reassembly.rs]]), and one report per kind of trouble
+  and minute ([[file:../src/reports.rs::8][reports.rs]]).
+
+Decisions: [[file:../openspec/changes/archive/2026-12-23-wire-format/design.md][lines]], [[file:../openspec/changes/archive/2026-12-24-chat/design.md][chat]]. Rules:
+[[file:../openspec/specs/wire-format/spec.md][wire-format]].
+
+* Saved state
+:PROPERTIES:
+:CUSTOM_ID: state
+:END:
+[[file:architecture-state.svg]]
+
+Everything that must survive a restart, in one private directory. The keys of a chat change
+with every message, so going back to an older state would encrypt two messages with the
+same key. This part exists to make that impossible after a crash.
+
+- *One change, one transaction* ([[file:../src/store.rs::210][save]]). OpenMLS writes its keys
+  through the same connection, so keys and session rules can't disagree.
+- *Files are replaced, not edited* ([[file:../src/files.rs::45][replace]]): written under
+  another name, synced, renamed.
+- *Three files, three lifetimes.* ~identity~ is made once by ~chut init~, ~pin~ changes only by
+  your command, ~session.db~ changes all the time. Losing the last one costs a session, not
+  your identity.
+- *Damage is found, not repaired.* A checksum covers the whole database
+  ([[file:../src/store/seal.rs::19][seal]]), and a helper that finds it wrong refuses to run.
+- *Pitfall:* a complete older copy looks valid. chut can't notice it, so never restore a
+  backup of this directory.
+- *Pitfall:* the files are not encrypted. Whoever can read them can be you.
+
+Decisions: [[file:../openspec/changes/archive/2026-12-23-helper-foundation/design.md][files and database]],
+[[file:../openspec/changes/archive/2026-12-23-session-start/design.md][what is saved]].
+
+* Formal model
+:PROPERTIES:
+:CUSTOM_ID: formal
+:END:
+[[file:architecture-formal.svg]]
+
+The session rules once more, in TLA+, together with an attacker who controls the network,
+crashes, and lost state. A program, TLC, tries every order of events within fixed limits.
+[[file:verification.org][Verification]] explains it, and what it doesn't show.
+
+* Checks
+:PROPERTIES:
+:CUSTOM_ID: checks
+:END:
+[[file:architecture-checks.svg]]
+
+[[file:../check.sh][check.sh]] runs all tests and every configuration of the model, without a network.
+
+- *Kill tests* stop the helper at every point where it writes or prints, start it again, and
+  let both sides go on ([[file:../src/helper/both_sides_test.rs::520][kill_everywhere]]). They
+  check what the model has to assume: that a save happens completely or not at all.
+- *Two helpers over a bad network* that loses, delays and repeats lines, with a made-up clock
+  ([[file:../src/helper/both_sides_test.rs::430][both_sides_test.rs]]).
+- *Two real WeeChats* with real helpers and a small IRC server
+  ([[file:../tests/python/test_both_sides.py::101][test_both_sides.py]]).
+- *A model run must fail in the expected way.* ~check.sh~ reads from each configuration
+  whether it has to pass, or which property it has to violate
+  ([[file:../check.sh::60][matches]]). Any other error counts as a failure.

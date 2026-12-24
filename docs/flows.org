@@ -1,0 +1,180 @@
+#+title: chut: flows
+#+options: ^:nil
+
+The three paths that matter most. The parts are described in
+[[file:architecture.org][Architecture]]. "Saves" always means one transaction that is on disk before the next
+arrow starts.
+
+* Starting a session
+
+Happens when both users type ~/chut start~, in either order. Before that, both have pinned the
+other's fingerprint. The side with the lower fingerprint is A.
+
+#+begin_src plantuml :file flow-start.svg :exports none
+skinparam backgroundColor transparent
+skinparam defaultFontColor #768390
+skinparam ArrowColor #8b949e
+skinparam SequenceLifeLineBorderColor #8b949e
+skinparam ParticipantBorderColor #8b949e
+skinparam ParticipantBackgroundColor transparent
+skinparam NoteBackgroundColor transparent
+skinparam NoteBorderColor #8b949e
+skinparam SequenceGroupBorderColor #8b949e
+skinparam SequenceGroupBackgroundColor transparent
+skinparam SequenceGroupBodyBackgroundColor transparent
+hide footbox
+participant "WeeChat script (A)" as SA
+participant "Helper program (A)" as HA
+participant "Helper program (B)" as HB
+participant "WeeChat script (B)" as SB
+SB -> HB: start
+HB -> HB: makes an offer, saves it
+HB -> HA: offer
+note right: again after 30 s, 60 s, ...\nuntil the Welcome arrives
+HA -> SA: "your peer has offered a new session"
+SA -> HA: start
+HA -> HA: checks pin, date, suite;\nmakes the session and a Welcome, saves both
+HA -> HB: Welcome
+note left: again and again\nuntil B has spoken in the session
+HB -> HB: checks that it answers this offer, pin, date,\ntwo members, pre-shared key;\ndeletes the old session, saves the new one
+HB -> SB: session active
+HB -> HA: acknowledgement, encrypted
+HA -> HA: decrypts it, deletes the old session,\nsaves the new one
+HA -> SA: session active
+#+end_src
+
+[[file:flow-start.svg]]
+
+The arrows between the two helpers stand for the whole way: frames, script, IRC, script,
+frames. An offer needs about 11 lines and a Welcome about 17, because post-quantum keys are
+large.
+
+- If A's user starts first, A waits, and answers as soon as the offer arrives.
+- If the acknowledgement is lost, A sends the Welcome again, and B answers with the same bytes.
+- A replayed old offer can be answered first. The current one is newer, and replaces it.
+
+Code: [[file:../src/session.rs::434][start_b]], [[file:../src/session.rs::750][hear]],
+[[file:../src/session.rs::460][answer]], [[file:../src/session.rs::785][join]],
+[[file:../src/session.rs::812][decrypt]].
+
+* Sending a chat message
+
+Happens when you press Enter in the chut buffer. The upper half is your computer, the lower
+half your peer's.
+
+#+begin_src plantuml :file flow-chat.svg :exports none
+skinparam backgroundColor transparent
+skinparam defaultFontColor #768390
+skinparam ArrowColor #8b949e
+skinparam SequenceLifeLineBorderColor #8b949e
+skinparam ParticipantBorderColor #8b949e
+skinparam ParticipantBackgroundColor transparent
+skinparam NoteBackgroundColor transparent
+skinparam NoteBorderColor #8b949e
+skinparam SequenceGroupBorderColor #8b949e
+skinparam SequenceGroupBackgroundColor transparent
+skinparam SequenceGroupBodyBackgroundColor transparent
+hide footbox
+participant "WeeChat" as W
+participant "WeeChat script" as S
+participant "Helper program" as H
+participant "Lines and queues" as N
+participant "Session rules" as R
+participant "MLS wrapper" as M
+participant "Saved state" as D
+group your computer
+W -> S: Enter
+S -> W: shows the text, marked (waiting)
+S -> H: send_chat, number, text
+H -> N: queue it
+N -> H: the next line can go out now
+H -> R: send
+R -> D: begin transaction
+R -> M: encrypt with the next key
+R -> D: count it, commit
+R -> H: encrypted message
+H -> N: split into lines
+loop each line, at the allowed speed
+  N -> H: line
+  H -> S: send_line
+  S -> W: PRIVMSG peer :chut1:...
+end
+H -> S: sent
+S -> W: removes the mark
+end
+group your peer's computer
+W -> S: PRIVMSG with a frame
+S -> H: irc_line
+H -> N: add the frame
+N -> H: message complete, hash is right
+H -> R: receive
+R -> D: begin transaction
+R -> M: authenticate, decrypt, delete the key
+R -> D: note its number, commit
+R -> H: chat, and a gap if numbers are missing
+H -> S: chat
+S -> W: shows it
+end
+#+end_src
+
+[[file:flow-chat.svg]]
+
+- "Sent" means that the last line left for the server. Nothing tells you that it was read.
+- If saving fails, nothing is sent, and the helper stops.
+- A crash between the last commit and the last arrow loses a message that nobody has seen. The
+  other order could show one twice. The next start warns about it.
+
+Code: [[file:../chut.py::1057][_send_chat]], [[file:../src/helper.rs::237][poll]],
+[[file:../src/session.rs::550][send]], [[file:../chut.py::1166][receive]],
+[[file:../src/session.rs::939][receive_chat]].
+
+* Replacing the keys
+
+Happens once a day while you both chat, or when one of you types ~/chut rekey~. Someone who
+copied the keys can't read what is sent after both sides have replaced theirs.
+
+#+begin_src plantuml :file flow-update.svg :exports none
+skinparam backgroundColor transparent
+skinparam defaultFontColor #768390
+skinparam ArrowColor #8b949e
+skinparam SequenceLifeLineBorderColor #8b949e
+skinparam ParticipantBorderColor #8b949e
+skinparam ParticipantBackgroundColor transparent
+skinparam NoteBackgroundColor transparent
+skinparam NoteBorderColor #8b949e
+skinparam SequenceGroupBorderColor #8b949e
+skinparam SequenceGroupBackgroundColor transparent
+skinparam SequenceGroupBodyBackgroundColor transparent
+hide footbox
+participant "WeeChat script (A)" as SA
+participant "Helper program (A)" as HA
+participant "Helper program (B)" as HB
+participant "WeeChat script (B)" as SB
+HB -> HB: a day has passed, chat is quiet;\nmakes a proposal with a new key, saves it
+note over SB: B sends no chat\nfrom here
+HB -> HA: proposal
+HA -> HA: checks that only keys change;\nadds a new key of its own,\nmoves to the new epoch, saves
+note over SA: A sends no chat\nfrom here
+HA -> HB: commit
+note over SA: the commit goes out again\nand again until B has spoken\nin the new epoch
+HB -> HB: checks it, moves to the new epoch, saves
+HB -> SB: keys replaced
+note over SB: B's chat goes on
+HB -> HA: acknowledgement, with the new keys
+HA -> HA: confirmed, saves
+HA -> SA: keys replaced
+note over SA: A's chat goes on
+#+end_src
+
+[[file:flow-update.svg]]
+
+- If A's user types ~/chut rekey~, A commits at once, without a proposal. This replaces only A's
+  key.
+- If both begin at the same time, A's commit wins. B discards its proposal and makes a new one
+  with the new keys.
+- A is never more than one epoch ahead of B, because it doesn't commit again before B has
+  confirmed. The [[file:verification.org][formal model]] checks this as ~EpochLead~.
+- When the daily update is due is decided in [[file:../src/schedule.rs::37][due]].
+
+Code: [[file:../src/session.rs::505][begin_update]], [[file:../src/session.rs::677][commit]],
+[[file:../src/session.rs::698][apply]].

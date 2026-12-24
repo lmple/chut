@@ -27,7 +27,7 @@ class WeeChat:
         server: IrcServer,
         *,
         nick: str = "me",
-        script: str | None = None,
+        script: str | None = (ROOT / "chut.py").read_text(),
     ) -> None:
         """Prepare the home directory. `script` can be a changed chut.py, or none."""
         self.home = home

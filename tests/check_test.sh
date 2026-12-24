@@ -76,6 +76,10 @@ dir="$(new_project script-lint)"
 printf '\nimport os\n' >>"$dir/chut.py"
 expect "an unused import fails" 1 "FAIL  ruff check" "$dir"
 
+dir="$(new_project script-types)"
+printf '\nx: int = "text"\n' >>"$dir/chut.py"
+expect "a wrong type in the script fails" 1 "FAIL  mypy" "$dir"
+
 dir="$(new_project test-types)"
 printf '    x: int = "text"\n    assert x\n' >>"$dir/tests/python/test_fixture.py"
 expect "a wrong type in a test fails" 1 "FAIL  mypy" "$dir"

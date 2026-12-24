@@ -12,7 +12,7 @@ select = ["ANN", "B", "BLE", "D", "E", "F", "I", "RUF", "SIM", "UP", "W"]
 convention = "pep257"
 
 [tool.mypy]
-files = ["tests/python"]
+files = ["chut.py", "tests/python"]
 python_version = "3.12"
 mypy_path = "tests/python:tests/python/stubs"
 strict = true
